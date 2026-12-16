@@ -1,0 +1,193 @@
+[
+  {
+    "type": "session_started",
+    "seq": 0,
+    "session_id": "s_483ed2bba3724fdaa56311d51b8a4a1a",
+    "request_id": "ef67e740-a4d2-4a17-8054-31dd85b47659",
+    "config": {
+      "protocol_version": 1,
+      "model": "transcribe-stream-2",
+      "audio": {
+        "format": "pcm_s16le",
+        "sample_rate": 16000,
+        "channels": 1
+      },
+      "turn_detection": {
+        "mode": "auto",
+        "eager": false,
+        "silence_timeout_ms": 5000
+      },
+      "results": {
+        "drafts": false,
+        "ignore_timestamps": false,
+        "diarize": true,
+        "tag_audio_events": true,
+        "speaker_turns": false,
+        "text_format": "written",
+        "primary_speaker": false,
+        "vad_events": false,
+        "eot_events": false
+      }
+    },
+    "limits": {
+      "max_session_ms": 1740000,
+      "max_turn_ms": 60000,
+      "max_frame_bytes": 1048576
+    }
+  },
+  {
+    "type": "speech_start",
+    "seq": 1,
+    "turn_index": 0,
+    "audio_ms": 0
+  },
+  {
+    "type": "user_turn_taken",
+    "seq": 2,
+    "turn_index": 0,
+    "audio_ms": 304
+  },
+  {
+    "type": "committed",
+    "seq": 3,
+    "turn_index": 0,
+    "text": "<|speaker:0|>Hello, thank you for calling. I'd like to check on my order, please. It was placed last Tuesday, and it still says processing.",
+    "words": [
+      {
+        "text": "Hello",
+        "start_ms": 160,
+        "end_ms": 400
+      },
+      {
+        "text": "thank",
+        "start_ms": 400,
+        "end_ms": 640
+      },
+      {
+        "text": "you",
+        "start_ms": 640,
+        "end_ms": 720
+      },
+      {
+        "text": "for",
+        "start_ms": 720,
+        "end_ms": 880
+      },
+      {
+        "text": "calling",
+        "start_ms": 880,
+        "end_ms": 1360
+      },
+      {
+        "text": "I'd",
+        "start_ms": 1680,
+        "end_ms": 1760
+      },
+      {
+        "text": "like",
+        "start_ms": 1760,
+        "end_ms": 1920
+      },
+      {
+        "text": "to",
+        "start_ms": 1920,
+        "end_ms": 2000
+      },
+      {
+        "text": "check",
+        "start_ms": 2000,
+        "end_ms": 2240
+      },
+      {
+        "text": "on",
+        "start_ms": 2240,
+        "end_ms": 2400
+      },
+      {
+        "text": "my",
+        "start_ms": 2400,
+        "end_ms": 2560
+      },
+      {
+        "text": "order",
+        "start_ms": 2560,
+        "end_ms": 2880
+      },
+      {
+        "text": "please",
+        "start_ms": 2880,
+        "end_ms": 3280
+      },
+      {
+        "text": "It",
+        "start_ms": 3520,
+        "end_ms": 3680
+      },
+      {
+        "text": "was",
+        "start_ms": 3680,
+        "end_ms": 3840
+      },
+      {
+        "text": "placed",
+        "start_ms": 3840,
+        "end_ms": 4160
+      },
+      {
+        "text": "last",
+        "start_ms": 4160,
+        "end_ms": 4480
+      },
+      {
+        "text": "Tuesday",
+        "start_ms": 4480,
+        "end_ms": 4960
+      },
+      {
+        "text": "and",
+        "start_ms": 4960,
+        "end_ms": 5120
+      },
+      {
+        "text": "it",
+        "start_ms": 5120,
+        "end_ms": 5200
+      },
+      {
+        "text": "still",
+        "start_ms": 5200,
+        "end_ms": 5440
+      },
+      {
+        "text": "says",
+        "start_ms": 5440,
+        "end_ms": 5680
+      },
+      {
+        "text": "processing",
+        "start_ms": 5680,
+        "end_ms": 6480
+      }
+    ],
+    "language": "English",
+    "language_code": "en",
+    "audio_start_ms": 0,
+    "audio_end_ms": 6720,
+    "reason": "audio_done",
+    "degraded": false,
+    "user_turn": true,
+    "turn_kind": "user",
+    "audio_received_ms": 6733,
+    "audio_processed_ms": 6720,
+    "audio_committed_ms": 6720
+  },
+  {
+    "type": "session_done",
+    "seq": 4,
+    "stats": {
+      "audio_ms": 6733,
+      "turns": 1,
+      "request_id": "ef67e740-a4d2-4a17-8054-31dd85b47659"
+    }
+  }
+]

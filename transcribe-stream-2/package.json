@@ -1,0 +1,9 @@
+{
+  "name": "transcribe-stream-2-on-sagemaker",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-sagemaker-runtime-http2": "3.1178.0",
+    "@msgpack/msgpack": "3.1.3"
+  }
+}
