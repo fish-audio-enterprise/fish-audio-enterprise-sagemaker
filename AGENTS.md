@@ -1,0 +1,63 @@
+# AGENTS.md
+
+This repository shows how to run Fish Audio's models, bought on AWS Marketplace, on Amazon SageMaker
+in the customer's own AWS account. If you are an AI assistant helping someone deploy or call one,
+read this, then the model's README.
+
+## transcribe-stream-2: realtime speech to text
+
+The guide is [`transcribe-stream-2/README.md`](transcribe-stream-2/README.md); run the commands in
+`transcribe-stream-2/`. The order:
+
+1. The person subscribes on AWS Marketplace and copies the model package ARN of the version, in their
+   region: each region has its own. Leave the subscription to them.
+2. Check the endpoint quota before deploying (`<instance type> for endpoint usage` in Service Quotas,
+   in that region) and ask for twice the most instances they will run (their `scale --max`). A
+   request can take a while.
+3. A role SageMaker can assume, with `AmazonSageMakerFullAccess`.
+4. Check the settings the person wants (the README's Settings) with `python deploy.py plan
+   [settings]`: it prints what an instance takes and deploys nothing, while `create` deploys right
+   after it prints. Then deploy with `python deploy.py create --model-package <arn> --role <arn>
+   [settings]` (changing settings later starts new instances), not with SageMaker calls of your own:
+   `deploy.py` sets the GPU driver (`InferenceAmiVersion`), the start-up timeouts and the routing the
+   container needs. It returns when the endpoint is in service, about 15 minutes later; `update`,
+   `configure` and `back` wait as long and then point the scaling at the new version. If your shell
+   has a time limit, run these four in the background; if `update`, `configure` or `back` is cut off,
+   run `scale` again once the endpoint is in service.
+5. Check it, with Node.js 20 or later: `npm install`, then `node realtime.mjs <endpoint name> sample.wav`.
+6. Scale it: `python deploy.py scale --min <n> --max <n>`.
+
+To call the endpoint from an application, start from `realtime.mjs` (Node.js) or the notebook
+(Python). Easy to get wrong:
+
+- The messages are those of the Fish Audio realtime speech-to-text API, MessagePack-encoded, over
+  `InvokeEndpointWithBidirectionalStream`, which goes to `runtime.sagemaker.<region>.amazonaws.com`
+  on port 8443. The
+  [WebSocket reference](https://docs.fish.audio/api-reference/endpoint/websocket/asr-realtime) has
+  every message and option; here there is no API key and no model header.
+- In Python, open the stream with `aws-sdk-sagemaker-runtime-http2` (Python 3.12 or later), as the
+  notebook does, and add the new streams and reconnects of `realtime.mjs`: the notebook has neither.
+- Send `keepalive` while no audio is sent: a stream that carries no message for 30 seconds is closed.
+  The model ends a session at 29 minutes, and SageMaker a stream at 30: continue on a new stream
+  before then, as `realtime.mjs` does. That new stream, like one after a reconnect, is a new session:
+  times, turn and speaker numbers start over, and what was sent with `context_add` and `configure`,
+  and the current `agent_speaking`, must be sent again.
+- `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) need the turn
+  detector (`--turn-detector`); word timestamps and `results.primary_speaker` need
+  `--word-timestamps`. Both need an 8-GPU instance type. Without word timestamps, a `config` with
+  `results.primary_speaker`, of any value, is refused.
+- `--turn-detector` without a number gives the turn detector 2 GPUs. That serves every stream on
+  `ml.p5.48xlarge` and `ml.p6-b300.48xlarge`, but on `ml.p5en.48xlarge` only 320 of the 480 an
+  instance takes: a stream past those has no turn detector for its whole session, so its turns end
+  about a second later, with no `eager_end_of_turn`, and every turn is the caller's, a backchannel or
+  a TV in the background too. There, ask the person which they want: `--turn-detector 3` gives every
+  stream the turn detector, with fewer streams an instance (`plan` prints both, with their other
+  settings).
+- Clients that ask for drafts need about half the default `--sessions-per-gpu`.
+- `configure` replaces the whole set of settings, and `scale` its `--never-scale-in`: repeat every
+  one to keep.
+- A stream that fails to open before any message arrives reached an instance at its limit of
+  streams, or one that is stopping: try again, and if it goes on, raise `--max` with
+  `deploy.py scale`, and the quota with it.
+
+When something fails, the README's Troubleshooting table says what to do.

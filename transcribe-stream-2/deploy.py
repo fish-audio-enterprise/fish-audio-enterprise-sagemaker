@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run Fish Audio transcribe-stream-2 on a SageMaker endpoint in your own AWS account.
 
+    python deploy.py plan [--instance-type <type>] [settings]    what an instance takes; deploys nothing
     python deploy.py create --model-package <arn> --role <arn> [--instance-type <type>] [settings]
     python deploy.py scale --min 1 --max 4 [--never-scale-in]    instances
     python deploy.py update --model-package <arn> --role <arn>    another version, same settings
@@ -8,12 +9,27 @@
     python deploy.py back                                         to the version before
     python deploy.py delete
 
-Settings: --turn-detector [GPUS], on a GPU of its own (or more), and --word-timestamps, on one
-more: so on an 8-GPU instance type. Every other GPU runs the model, and an instance takes what they
-take together (gpu_plan). Change what a GPU takes with --sessions-per-gpu (lower for clients that
-ask for drafts), and what one of the turn detector's serves with --turn-detector-sessions: a stream
-that starts when they are full ends its turns as without it. configure takes the whole set, as
-create does: a setting left out goes back to its default.
+Settings: --turn-detector takes GPUs of its own: 2, or the number given (1 to 4). Each of them serves
+a set number of streams (--turn-detector-sessions), and a stream that starts while they serve all
+they can has no turn detector for its whole session: its turns end about a second later, with no
+eager end of turn, and every turn is the caller's, a backchannel such as "mm-hm" or a TV in the
+background too. 2 serve every stream on ml.p5.48xlarge and ml.p6-b300.48xlarge. On ml.p5en.48xlarge
+they serve 320 of the 480 streams an instance takes; --turn-detector 3 serves every one of the 400 it
+then takes, for about a fifth more instances for the same calls. --word-timestamps takes one more
+GPU. Both need an 8-GPU instance type. Every other GPU runs the model, and an instance takes what they
+take together. Change what a GPU takes with --sessions-per-gpu (about half for clients that ask for
+drafts). configure takes the whole set, as create does: a setting left out goes back to its default.
+
+What an instance takes at the defaults, as plan prints it:
+
+    python deploy.py plan                                          ml.p5en.48xlarge, 8 H200: 640
+    python deploy.py plan --turn-detector                          480, 320 with the turn detector
+    python deploy.py plan --turn-detector 3                        400, all with the turn detector
+    python deploy.py plan --turn-detector --word-timestamps        400, 320 with the turn detector
+    python deploy.py plan --turn-detector --sessions-per-gpu 40    240, all: clients that ask for drafts
+    python deploy.py plan --instance-type ml.p5.48xlarge --turn-detector         8 H100: 288, all
+    python deploy.py plan --instance-type ml.p6-b300.48xlarge --turn-detector    8 B300: 672, all
+    python deploy.py plan --instance-type ml.p5.4xlarge                          1 H100: 48
 
 The model package ARN comes from your AWS Marketplace subscription and names a version in one
 region. The role is one SageMaker can assume, with the AmazonSageMakerFullAccess policy.
@@ -215,6 +231,10 @@ def gpu_plan(instance_type: str, settings: dict, per_gpu: int = 0) -> tuple[str,
     return gpu, turn, timestamps, model, streams
 
 
+def turn_detector_serves(gpu: str, turn: int, settings: dict) -> int:
+    return turn * int(settings.get("ATD_CONCURRENCY") or TURN_DETECTOR_STREAMS[gpu])
+
+
 def show(instance_type: str, settings: dict, per_gpu: int = 0) -> None:
     gpu, turn, timestamps, model, streams = gpu_plan(instance_type, settings, per_gpu)
     print(
@@ -222,8 +242,11 @@ def show(instance_type: str, settings: dict, per_gpu: int = 0) -> None:
         f"word timestamps on {timestamps}; each instance takes {streams} streams at once"
     )
     if turn:
-        served = min(streams, turn * int(settings.get("ATD_CONCURRENCY") or TURN_DETECTOR_STREAMS[gpu]))
-        print(f"the turn detector serves {served} of them; the others end their turns as without it")
+        served = turn_detector_serves(gpu, turn, settings)
+        if served >= streams:
+            print("the turn detector serves every one of them")
+        else:
+            print(f"the turn detector serves {served} of them; the others end their turns as without it")
 
 
 def positive(value: str) -> int:
@@ -257,12 +280,15 @@ def arguments() -> argparse.Namespace:
     version.add_argument("--model-package", required=True)
     version.add_argument("--role", required=True)
     chosen = argparse.ArgumentParser(add_help=False)
-    chosen.add_argument("--turn-detector", nargs="?", const=1, type=int, choices=(1, 2, 3, 4), metavar="GPUS")
+    # Without a number, 2 GPUs: what they serve on each instance type is in the module docstring.
+    chosen.add_argument("--turn-detector", nargs="?", const=2, type=int, choices=(1, 2, 3, 4), metavar="GPUS")
     chosen.add_argument("--word-timestamps", action="store_true")
     chosen.add_argument("--sessions-per-gpu", type=positive)
     chosen.add_argument("--turn-detector-sessions", type=positive)
-    create = commands.add_parser("create", parents=[version, chosen])
-    create.add_argument("--instance-type", default="ml.p5en.48xlarge", choices=tuple(GPUS))
+    machine = argparse.ArgumentParser(add_help=False)
+    machine.add_argument("--instance-type", default="ml.p5en.48xlarge", choices=tuple(GPUS))
+    commands.add_parser("plan", parents=[machine, chosen])
+    commands.add_parser("create", parents=[version, machine, chosen])
     commands.add_parser("update", parents=[version])
     commands.add_parser("configure", parents=[chosen])
     scale = commands.add_parser("scale")
@@ -276,6 +302,9 @@ def arguments() -> argparse.Namespace:
 
 def main() -> None:
     args = arguments()
+    if args.command == "plan":  # before any AWS client: it needs no account or region
+        show(args.instance_type, settings(args))
+        return
     endpoint = Endpoint(args.name, args.region)
     if args.command == "create":
         chosen = settings(args)
