@@ -6,52 +6,89 @@ network: audio and text stay in your account.
 
 | File | What it is |
 | --- | --- |
-| `deploy.py` | Creates, configures, scales, updates and deletes the endpoint |
+| `deploy.py` | Plans, creates, configures, scales, updates and deletes the endpoint |
 | `realtime.mjs` | A sample client: transcribes a recording at the speed it was spoken |
-| `transcribe_stream_2_on_sagemaker.ipynb` | The same in Python, from deploying to deleting |
+| `transcribe_stream_2_on_sagemaker.ipynb` | In Python: deploys, transcribes `sample.wav` on one stream and deletes, without the new streams and reconnects of `realtime.mjs` |
 | `sample.wav`, `sample-output.json` | A recording, and the messages the endpoint answers it with (word timestamps on) |
+
+An AI coding assistant can start from [`AGENTS.md`](../AGENTS.md).
 
 ## Deploy
 
 1. Subscribe on AWS Marketplace, then copy the model package ARN of the version and AWS Region you want.
-2. Ask for an endpoint quota of the instance type you run (`ml.p5en.48xlarge for endpoint usage`: eight
-   H200; also `ml.p5.48xlarge`, eight H100, `ml.p5.4xlarge`, one H100, and `ml.p6-b300.48xlarge`, eight
-   B300). Updating an endpoint starts a second set of instances first, so ask for twice the instances
-   you run.
+2. Ask for an endpoint quota of the instance type you run, `<instance type> for endpoint usage` in
+   Service Quotas: `ml.p5en.48xlarge` for eight H200 (the default), `ml.p5.48xlarge` for eight H100,
+   `ml.p5.4xlarge` for one H100, or `ml.p6-b300.48xlarge` for eight B300. Updating an endpoint starts a
+   second set of instances first, so ask for twice the most instances you will run (your `scale --max`).
 3. A role SageMaker can assume, with the `AmazonSageMakerFullAccess` policy.
 
 ```bash
-pip install boto3
+pip install --upgrade boto3
 python deploy.py create --model-package <arn> --role <arn>
 python deploy.py scale --min 1 --max 4
 ```
 
-`create` runs the endpoint on `ml.p5en.48xlarge`; `--instance-type` picks another of the four.
+`create` runs the endpoint `transcribe-stream-2` on `ml.p5en.48xlarge`, in the region your AWS
+configuration names; `--instance-type` picks another of the four, and `--name` and `--region`, before
+the command, another name and region (`python deploy.py --region us-west-2 create ...`); give them to
+every later command too. Put the
+[settings](#settings) you want on its line too: changing them later starts new instances.
 `deploy.py` names the GPU driver the container needs (`InferenceAmiVersion`
 `al2023-ami-sagemaker-inference-gpu-4-1`), the time an instance may take to download the weights and
 start (`ModelDataDownloadTimeoutInSeconds` 1800, `ContainerStartupHealthCheckTimeoutInSeconds`
 1200), the routing, and with `scale` the automatic scaling. For calls that must not be cut, add
-`--never-scale-in` to `scale`: removing an instance ends the calls on it. `update`, `configure` and
-`back` start the new version's instances first and send new calls to them; the calls in progress
-end at their next pause, or within 15 seconds with the words so far, and the client connects them
-again. Take `deploy.py` from this repository again before `update`: the new version's streams per
-GPU come from its table. A version whose instances take fewer streams (the turn detector on, fewer
-per GPU) takes back only that many on the instances running: raise `scale --min` first, switch once
-`aws sagemaker describe-endpoint --endpoint-name <name>` shows `InService` with the added
-instances, then run `scale` again with the `--min` you want.
+`--never-scale-in` each time you run `scale`: removing an instance ends the calls on it.
+
+## Check it
+
+`create` returns once the endpoint is in service, about 15 minutes after it starts. Then transcribe
+the sample recording with it, with Node.js 20 or later:
+
+```bash
+npm install
+node realtime.mjs transcribe-stream-2 sample.wav
+```
+
+The client prints each turn's text when it is committed, then one JSON line with the whole text and
+the seconds of audio sent; `sample-output.json` holds the endpoint's messages for the same recording.
+It calls the endpoint in the region of `AWS_REGION` or of your AWS profile. Each instance's log is in
+CloudWatch, in the log group `/aws/sagemaker/Endpoints/<endpoint name>`: when it starts, it names the
+GPUs and the streams the instance takes at once.
+
+## Settings
 
 | Setting | What | Default |
 | --- | --- | --- |
-| `--turn-detector [GPUS]` | The turn detector model, on GPUs of its own (one, or up to four): turns end sooner | off |
-| `--word-timestamps` | Each word's start and end, on a GPU of its own; a client asks for them with `"results": {"ignore_timestamps": false}` in its `config` | off |
+| `--turn-detector [GPUS]` | The turn detector model, on GPUs of its own: 2, or the number given (1 to 4). Turns end sooner, with `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) | off |
+| `--word-timestamps` | Each word's start and end, and `results.primary_speaker`, on a GPU of its own; a client asks for timestamps with `"results": {"ignore_timestamps": false}` in its `config` | off |
 | `--sessions-per-gpu <n>` | Streams each GPU that runs the model takes at once, from clients that ask for no drafts | H200 80, H100 48, B300 112 |
 | `--turn-detector-sessions <n>` | Streams each of the turn detector's GPUs serves at once | H200 and H100 160, B300 400 |
 
-The turn detector and word timestamps need an 8-GPU instance type. Every other GPU runs the model, and
-an instance takes what those GPUs take together; `create` prints that number, and `scale` adds an
-instance when the streams on each pass three quarters of it. With the turn detector on, a stream that
-starts when its GPUs are full ends its turns as without it; `create` prints how many it serves. Clients that ask for drafts (`"results": {"drafts": true}`) need about half the
-`--sessions-per-gpu`.
+The turn detector and word timestamps need an 8-GPU instance type. The remaining GPUs run the model,
+and an instance takes what they take together; `scale` adds an instance when the streams on each pass
+three quarters of it. At the defaults, an instance takes:
+
+| Instance type | Nothing on | `--turn-detector` | `--turn-detector --word-timestamps` |
+| --- | --- | --- | --- |
+| `ml.p5en.48xlarge`, 8 H200 (the default) | 640 | 480, 320 with the turn detector | 400, 320 with the turn detector |
+| `ml.p5.48xlarge`, 8 H100 | 384 | 288, all with it | 240, all with it |
+| `ml.p6-b300.48xlarge`, 8 B300 | 896 | 672, all with it | 560, all with it |
+| `ml.p5.4xlarge`, 1 H100 | 48 | needs 8 GPUs | needs 8 GPUs |
+
+`--turn-detector` gives the turn detector 2 GPUs, and a number gives it that many. A stream that
+starts while they serve all they can has no turn detector for its whole session: its turns end about
+a second later, with no `eager_end_of_turn`, and every turn is the caller's, a backchannel or a TV in
+the background too; nothing tells the client. 2 GPUs serve every stream on `ml.p5.48xlarge` and `ml.p6-b300.48xlarge`. On
+`ml.p5en.48xlarge` they serve 320 of the 480 streams an instance takes: at 360, where `scale` adds an
+instance, about 40 streams have none, and at 480, 160. `--turn-detector 3` serves every one of the
+400 streams an instance then takes, for about a fifth more instances for the same calls. Try both with
+your own calls (see [Capacity](#capacity)).
+
+`python deploy.py plan` with your settings prints what an instance takes and how many of them the
+turn detector serves, and deploys nothing; `create` prints the same before it deploys. Clients that
+ask for drafts (`"results": {"drafts": true}`) need about half the `--sessions-per-gpu`:
+`python deploy.py plan --turn-detector --sessions-per-gpu 40` prints 240 on `ml.p5en.48xlarge`, every
+one with the turn detector.
 
 `configure` gives a running endpoint other settings, and its scaling follows. It takes the whole set,
 as `create` does: a setting left out goes back to its default. To halve the streams per GPU of an
@@ -61,29 +98,85 @@ H200 endpoint with no other settings, for clients that ask for drafts:
 python deploy.py configure --sessions-per-gpu 40
 ```
 
+## Capacity
+
+An instance refuses streams past the number `create` prints, and scaling works from that number. How
+many streams it serves well depends on your audio and on what your clients ask for, so measure it
+with your own traffic before you plan for many: hold the endpoint at one instance (`scale --min 1
+--max 1`) and add streams of your own recordings until the time from the end of a turn to its
+`committed` message is longer than you accept. Measure on settings where the turn detector, if on,
+serves every stream (`plan` says so): past what it serves, turns end about a second later at any load.
+Copies of `realtime.mjs` send recordings at the speed they were spoken, but print no timings. Take a
+total below that point, divide it by the GPUs that ran the model in that test (`plan` prints how
+many), round down, and set the result as `--sessions-per-gpu` with `configure`, with the other
+settings you keep; `plan` shows the result first. For N calls at once, set `scale --max` to N divided
+by three quarters of what an instance takes, rounded up. An added instance is ready about 10 minutes
+later, so let `--min` cover your usual peak. For an estimate before you test, ask Fish Audio at
+support@fish.audio.
+
 ## Transcribe
 
-```bash
-npm install
-node realtime.mjs <endpoint-name> sample.wav
-```
-
-The client calls the endpoint in the region of `AWS_REGION` or of your AWS profile.
+The client opens a bidirectional stream (`InvokeEndpointWithBidirectionalStream`) and sends the
+messages of the Fish Audio realtime speech-to-text API, MessagePack-encoded: a `config`, then
+`audio` once the session has started, then `audio_done`. Every message and config option is in the
+[WebSocket reference](https://docs.fish.audio/api-reference/endpoint/websocket/asr-realtime). Here
+they go over the stream, with no API key and no model header, and some need a setting above. A stream
+that carries no message for 30 seconds is closed: while no audio is sent, send `keepalive`. The stream
+goes to `runtime.sagemaker.<region>.amazonaws.com` on port 8443, not 443: let it through your
+firewalls and proxies.
 
 Text is written by default, numbers and symbols as written ("$25"); `"results": {"text_format":
 "spoken"}` in the `config` gives it as spoken.
 
-The client opens a bidirectional stream (`InvokeEndpointWithBidirectionalStream`) and sends the
-messages of the Fish Audio realtime speech-to-text API, MessagePack-encoded: a `config`, then
-`audio` once the session has started, then `audio_done`. Copy it into your application: it also
+Copy the client into your application: it also
 
-- continues a call longer than 30 minutes, which is how long SageMaker keeps a stream, on a new
-  stream at the first pause after 25 minutes;
+- continues a long call on a new stream, at the first pause after 25 minutes or at 28 minutes
+  whatever is being said (the model ends a session at 29 minutes, and SageMaker a stream at 30);
 - connects again when an instance stops or is at its limit of streams.
 
-The program that calls the endpoint needs `sagemaker:InvokeEndpoint` and
-`sagemaker:InvokeEndpointWithBidirectionalStream` on the endpoint's ARN.
+Either way the new stream is a new session: times (`*_ms`), turn and speaker numbers start over, and
+what you sent with `context_add` and `configure`, and the current `agent_speaking`, must be sent again.
+
+## Update and delete
+
+`python deploy.py update --model-package <arn> --role <arn>` moves the endpoint to another version
+with the same settings, `configure` to other settings, and `back` to the version before. Each starts the new version's instances first and sends new calls to them; the calls
+in progress end at their next pause, or within 15 seconds with the words so far, and the client
+connects them again. Each waits until the endpoint is in service, about 15 minutes, and only then
+points the scaling at the new version: if you stop it sooner, run `scale` again once the endpoint is
+in service. Take `deploy.py` from this repository again before `update`: the new version's
+streams per GPU come from its table. If the new version takes fewer streams per instance (the turn
+detector turned on, or fewer per GPU), the same number of instances cannot take back every call:
+raise `scale --min` first, switch once `aws sagemaker describe-endpoint --endpoint-name <endpoint name>`
+shows `InService` with the added instances, then run `scale` again with the `--min` you want.
+
+`python deploy.py delete` deletes the endpoint, which is what costs money. Its versions, each a model
+and an endpoint configuration, are free and stay.
+
+## Data and security
+
+- The model runs with network isolation: its container has no network.
+- No Fish Audio account, API key or license is involved. You subscribe on AWS Marketplace, and IAM
+  decides who may call the endpoint: the program that calls it needs `sagemaker:InvokeEndpoint` and
+  `sagemaker:InvokeEndpointWithBidirectionalStream` on the endpoint's ARN.
+- The endpoint reports each stream's usage, in session hours, to AWS Marketplace for your bill.
+  Nothing else of a call leaves your account: the endpoint's logs go to CloudWatch in it.
+
+## Troubleshooting
+
+| What you see | Why | What to do |
+| --- | --- | --- |
+| `create` stops at once with `ResourceLimitExceeded` | No endpoint quota, or not enough, for the instance type in that region | Ask for `<instance type> for endpoint usage` in Service Quotas: twice your `scale --max` |
+| `create` stops with `WaiterError` after about 30 minutes, and `aws sagemaker describe-endpoint --endpoint-name <endpoint name>` shows `InsufficientInstanceCapacity` in `FailureReason` | AWS had no free machine of that type | `python deploy.py delete`, and once `aws sagemaker wait endpoint-deleted --endpoint-name <endpoint name>` returns, try again later, another instance type, or another region with its own model package ARN |
+| `create` stops with `WaiterError`, and `FailureReason` names something else | The container did not start | Read its log in CloudWatch, `/aws/sagemaker/Endpoints/<endpoint name>`. An endpoint made without `deploy.py` needs the GPU driver and the two timeouts that [Deploy](#deploy) names |
+| Opening a stream fails before any message arrives | The instance it reached is at its limit of streams, or stopping | Try again, as the client does; if it goes on, raise `--max` with `scale`, and the quota with it |
+| An `error` with `error_type` `invalid_config` says `results.primary_speaker is not supported by this model` | Word timestamps are off: a `config` with `results.primary_speaker`, of any value, is refused | Deploy with `--word-timestamps`, or leave the field out |
+| A stream closes after 30 seconds | No message for 30 seconds | Send `keepalive` while no audio is sent |
+| A session ends at 29 minutes | The model's limit for a session (`max_session_ms` in `session_started`); SageMaker ends a stream at 30 | Continue on a new stream before then, as the client does |
 
 ## Billing
 
-The price is on the product's page on AWS Marketplace. AWS bills it on your AWS bill, on top of the instances.
+You pay per session hour: each stream counts the longer of the time it was open and the audio sent,
+in whole seconds, and a stream open without audio counts too. The price is on the product's page on
+AWS Marketplace: on its pricing table, one request is one session hour. AWS bills it on your AWS bill,
+on top of the instances.
