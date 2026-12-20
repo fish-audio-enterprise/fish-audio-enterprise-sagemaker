@@ -2,7 +2,7 @@
 """Run Fish Audio transcribe-stream-2 on a SageMaker endpoint in your own AWS account.
 
     python deploy.py plan [--instance-type <type>] [settings]    what an instance takes; deploys nothing
-    python deploy.py create --model-package <arn> --role <arn> [--instance-type <type>] [settings]
+    python deploy.py create --model-package <arn> --role <arn> [--instance-type <type>] [--reservation <arn>] [settings]
     python deploy.py scale --min 1 --max 4 [--never-scale-in]    instances
     python deploy.py update --model-package <arn> --role <arn>    another version, same settings
     python deploy.py configure [settings]                         the same version, other settings
@@ -33,6 +33,11 @@ What an instance takes at the defaults, as plan prints it:
 
 The model package ARN comes from your AWS Marketplace subscription and names a version in one
 region. The role is one SageMaker can assume, with the AmazonSageMakerFullAccess policy.
+
+With --reservation, the ARN of a SageMaker training plan for endpoints, the endpoint runs on the plan's
+instances and no others: give --instance-type the plan's instance type, and create once the plan is
+active. update and configure keep the plan. AWS starts stopping the plan's instances 30 minutes before
+each of its reserved blocks ends, and the endpoint stops serving.
 """
 
 from __future__ import annotations
@@ -77,8 +82,13 @@ class Endpoint:
         self._scaling = boto3.client("application-autoscaling", region_name=region)
         self._resource = f"endpoint/{name}/variant/{VARIANT}"
 
-    def create(self, model_package: str, role: str, instance_type: str, settings: dict) -> None:
-        version = self._add_version(model_package, role, instance_type, settings)
+    def create(
+        self, model_package: str, role: str, instance_type: str, settings: dict, reservation: str | None = None
+    ) -> None:
+        capacity = None
+        if reservation is not None:  # an empty ARN is refused, not deployed on demand
+            capacity = {"CapacityReservationPreference": "capacity-reservations-only", "MlReservationArn": reservation}
+        version = self._add_version(model_package, role, instance_type, settings, capacity=capacity)
         self._sagemaker.create_endpoint(EndpointName=self.name, EndpointConfigName=version)
         self._wait("about 15 minutes")
 
@@ -111,9 +121,12 @@ class Endpoint:
 
     def update(self, model_package: str, role: str) -> None:
         running = self._running()
-        instance_type, settings = running["ProductionVariants"][0]["InstanceType"], self._settings()
-        show(instance_type, settings)
-        self._switch(self._add_version(model_package, role, instance_type, settings, running["EndpointConfigName"]))
+        variant, settings = running["ProductionVariants"][0], self._settings()
+        show(variant["InstanceType"], settings)
+        before, capacity = running["EndpointConfigName"], variant.get("CapacityReservationConfig")
+        self._switch(
+            self._add_version(model_package, role, variant["InstanceType"], settings, before, capacity=capacity)
+        )
 
     def configure(self, settings: dict) -> None:
         running = self._running()
@@ -122,8 +135,8 @@ class Endpoint:
         per_gpu = int(self._tags(running).get(PER_GPU, 0))  # the same model package: its own default
         show(variant["InstanceType"], settings, per_gpu)
         package, role = model["PrimaryContainer"]["ModelPackageName"], model["ExecutionRoleArn"]
-        before = running["EndpointConfigName"]
-        self._switch(self._add_version(package, role, variant["InstanceType"], settings, before, per_gpu))
+        before, capacity = running["EndpointConfigName"], variant.get("CapacityReservationConfig")
+        self._switch(self._add_version(package, role, variant["InstanceType"], settings, before, per_gpu, capacity))
 
     def back(self) -> None:
         """To the version the running one replaced: never to one that did not start, or that back left."""
@@ -138,7 +151,14 @@ class Endpoint:
         self._sagemaker.delete_endpoint(EndpointName=self.name)
 
     def _add_version(
-        self, model_package: str, role: str, instance_type: str, settings: dict, before: str = "", per_gpu: int = 0
+        self,
+        model_package: str,
+        role: str,
+        instance_type: str,
+        settings: dict,
+        before: str = "",
+        per_gpu: int = 0,
+        capacity: dict | None = None,
     ) -> str:
         version = f"{self.name}-{time.strftime('%Y%m%d%H%M%S', time.gmtime())}"
         self._sagemaker.create_model(
@@ -159,6 +179,8 @@ class Endpoint:
             "ModelDataDownloadTimeoutInSeconds": 1800,
             "ContainerStartupHealthCheckTimeoutInSeconds": 1200,
         }
+        if capacity:
+            variant["CapacityReservationConfig"] = capacity
         tags = [{"Key": PER_GPU, "Value": str(per_gpu or STREAMS_PER_GPU[GPUS[instance_type][0]])}]
         if before:
             tags.append({"Key": BEFORE, "Value": before})
@@ -288,7 +310,10 @@ def arguments() -> argparse.Namespace:
     machine = argparse.ArgumentParser(add_help=False)
     machine.add_argument("--instance-type", default="ml.p5en.48xlarge", choices=tuple(GPUS))
     commands.add_parser("plan", parents=[machine, chosen])
-    commands.add_parser("create", parents=[version, machine, chosen])
+    create = commands.add_parser("create", parents=[version, machine, chosen])
+    create.add_argument(
+        "--reservation", metavar="ARN", help="a SageMaker training plan for endpoints: its instances only"
+    )
     commands.add_parser("update", parents=[version])
     commands.add_parser("configure", parents=[chosen])
     scale = commands.add_parser("scale")
@@ -309,7 +334,7 @@ def main() -> None:
     if args.command == "create":
         chosen = settings(args)
         show(args.instance_type, chosen)
-        endpoint.create(args.model_package, args.role, args.instance_type, chosen)
+        endpoint.create(args.model_package, args.role, args.instance_type, chosen, args.reservation)
     elif args.command == "update":
         endpoint.update(args.model_package, args.role)
     elif args.command == "configure":

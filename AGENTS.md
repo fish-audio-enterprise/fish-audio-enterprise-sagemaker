@@ -56,6 +56,9 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
 - Clients that ask for drafts need about half the default `--sessions-per-gpu`.
 - `configure` replaces the whole set of settings, and `scale` its `--never-scale-in`: repeat every
   one to keep.
+- A SageMaker training plan the person bought, of an instance type `deploy.py` takes, goes on the
+  endpoint only at `create`: `--reservation <plan ARN> --instance-type <the plan's>`, once the plan
+  is active. `update` and `configure` keep it.
 - A stream that fails to open before any message arrives reached an instance at its limit of
   streams, or one that is stopping: try again, and if it goes on, raise `--max` with
   `deploy.py scale`, and the quota with it.
