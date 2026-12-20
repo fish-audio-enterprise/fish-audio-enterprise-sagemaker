@@ -39,6 +39,13 @@ start (`ModelDataDownloadTimeoutInSeconds` 1800, `ContainerStartupHealthCheckTim
 1200), the routing, and with `scale` the automatic scaling. For calls that must not be cut, add
 `--never-scale-in` each time you run `scale`: removing an instance ends the calls on it.
 
+To run on instances you reserved with a SageMaker training plan for endpoints, for one of the four
+instance types, add `--reservation <plan ARN>` and `--instance-type <the plan's instance type>` to
+`create`, once the plan is active: the endpoint then runs on the plan's instances and no others, and
+`update` and `configure` keep the plan. Keep `scale --max` within the instances the plan holds. AWS
+starts stopping the plan's instances 30 minutes before each of its reserved blocks ends, and the
+endpoint stops serving.
+
 ## Check it
 
 `create` returns once the endpoint is in service, about 15 minutes after it starts. Then transcribe
