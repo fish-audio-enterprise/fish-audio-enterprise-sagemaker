@@ -16,8 +16,9 @@ An AI coding assistant can start from [`AGENTS.md`](../AGENTS.md).
 ## Deploy
 
 1. Subscribe on AWS Marketplace, which needs no approval from us, then copy the model package ARN of the
-   version and AWS Region you want. If the product page does not open for your AWS account, send the
-   account's 12-digit ID to support@fish.audio.
+   version (`transcribe-stream-2-20261222c` or later) and AWS Region you want. A subscription runs the
+   defaults, with no [settings](#settings), for now. If the product page does not open for your AWS
+   account, send the account's 12-digit ID to support@fish.audio.
 2. Ask for an endpoint quota of the instance type you run, `<instance type> for endpoint usage` in
    Service Quotas: `ml.p5en.48xlarge` for eight H200 (the default), `ml.p5e.48xlarge` for eight H200,
    `ml.p5.48xlarge` for eight H100, `ml.p5.4xlarge` for one H100, or `ml.p6-b300.48xlarge` for eight
@@ -36,7 +37,8 @@ boto3 needs its `crt` extra to use credentials from `aws login`. `create` runs t
 configuration names; `--instance-type` picks another of the five, and `--name` and `--region`, before
 the command, another name and region (`python deploy.py --region us-west-2 create ...`); give them to
 every later command too. Put the
-[settings](#settings) you want on its line too: changing them later starts new instances.
+[settings](#settings) you want on its line too (none with an AWS Marketplace subscription, for now):
+changing them later starts new instances.
 `deploy.py` names the GPU driver the container needs (`InferenceAmiVersion`
 `al2023-ami-sagemaker-inference-gpu-4-1`), the time an instance may take to download the weights and
 start (`ModelDataDownloadTimeoutInSeconds` 1800, `ContainerStartupHealthCheckTimeoutInSeconds`
@@ -70,6 +72,13 @@ CloudWatch, in the log group `/aws/sagemaker/Endpoints/<endpoint name>`: when it
 GPUs and the streams the instance takes at once.
 
 ## Settings
+
+A model package from an AWS Marketplace subscription takes none of these for now: AWS refuses
+settings on it. Plan and deploy it without them, and it runs the defaults (version
+`transcribe-stream-2-20261222c` and later); `deploy.py` stops before deploying it with any other.
+Where this guide says to change a setting, plan on the defaults instead: if an instance serves fewer
+streams well than it takes, keep more instances running with `scale --min` (and `--max` at least as
+many), or open fewer streams at once; and leave `results.primary_speaker` out of a `config`.
 
 | Setting | What | Default |
 | --- | --- | --- |
@@ -209,9 +218,9 @@ end, and are billed, so stop your clients first.
 | `create` stops after about 30 minutes with `did not start: ... InsufficientInstanceCapacity ...` | AWS had no free machine of that type | `python deploy.py delete`, and once `aws sagemaker wait endpoint-deleted --endpoint-name <endpoint name>` returns, try again later, another instance type, or another region with its own model package ARN |
 | `create` stops with `did not start` and another reason | The container did not start | Read its log in CloudWatch, `/aws/sagemaker/Endpoints/<endpoint name>`. An endpoint made without `deploy.py` needs the GPU driver and the two timeouts that [Deploy](#deploy) names |
 | Opening a stream fails before any message arrives, with `ModelError` 424 `Failed to establish WebSocket connection` | The instance it reached is at its limit of streams, or stopping | Try again, as the client does; if it goes on, raise `--max` with `scale`, and the quota with it |
-| An `error` with `error_type` `invalid_config` says `results.primary_speaker is not supported by this model` | Word timestamps are off: a `config` with `results.primary_speaker`, of any value, is refused | Deploy with `--word-timestamps`, or leave the field out |
+| An `error` with `error_type` `invalid_config` says `results.primary_speaker is not supported by this model` | Word timestamps are off: a `config` with `results.primary_speaker`, of any value, is refused | Leave the field out, or deploy with `--word-timestamps`, which a subscription does not take for now |
 | An `error` with `error_type` `invalid_config` says `results.diarization_mode is not supported by this model` | This endpoint does not take the field, of any value | Leave it out |
-| Some turns come with an `error` of `error_type` `engine_error`, then a `committed` with `degraded: true` | The turn's final pass failed: under load, most often because the GPUs take more streams than they hold | Read the instance's log in CloudWatch; if it comes with your busiest hours, lower `--sessions-per-gpu` with `configure`, with your other settings |
+| Some turns come with an `error` of `error_type` `engine_error`, then a `committed` with `degraded: true` | The turn's final pass failed: under load, most often because the GPUs take more streams than they hold | Read the instance's log in CloudWatch; if it comes with your busiest hours, lower `--sessions-per-gpu` with `configure`, with your other settings; with a subscription, keep more instances running (`scale --min`) |
 | A stream closes after 30 seconds | No message for 30 seconds | Send `keepalive` while no audio is sent |
 | A stream closes during a call with no message | The credentials that signed it expired | Move to a new stream before they expire, as the client does, or open streams with credentials that last longer than your calls |
 | `update` or `configure` prints `did not start, still on ...: The provided capacity reservation is in invalid status or has insufficient capacity` | The training plan has no instance free for the new version's | Reserve twice the instances you run, or `delete` and `create` again |

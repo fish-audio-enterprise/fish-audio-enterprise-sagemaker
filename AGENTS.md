@@ -16,9 +16,13 @@ The guide is [`transcribe-stream-2/README.md`](transcribe-stream-2/README.md); r
    request can take a while.
 3. A role SageMaker can assume, with `AmazonSageMakerFullAccess`.
 4. Check the settings the person wants (the README's Settings) with `python deploy.py plan
-   [settings]`: it prints what an instance takes and deploys nothing, while `create` deploys right
-   after it prints. Then deploy with `python deploy.py create --model-package <arn> --role <arn>
-   [settings]` (changing settings later starts new instances), not with SageMaker calls of your own:
+   [settings]`. A model package from an AWS Marketplace subscription takes no settings for now: for
+   one, plan and create with the instance type alone (version `transcribe-stream-2-20261222c` or
+   later), tell the person it runs the defaults, and where the README would change a setting, plan
+   on the defaults: more instances with `scale --min`, or fewer streams at once. `plan` prints what an
+   instance takes and deploys nothing, while `create` deploys right after it prints. Then deploy with
+   `python deploy.py create --model-package <arn> --role <arn> [settings]` (changing settings later
+   starts new instances), not with SageMaker calls of your own:
    `deploy.py` sets the GPU driver (`InferenceAmiVersion`), the start-up timeouts and the routing the
    container needs. It returns when the endpoint is in service, about 15 minutes later; `update`,
    `configure` and `back` wait as long and then point the scaling at the new version. If your shell
@@ -53,6 +57,8 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
   `--word-timestamps`. Both need an 8-GPU instance type: `ml.p5.4xlarge` has neither. Without word timestamps, a `config` with
   `results.primary_speaker`, of any value, is refused; a `config` with `results.diarization_mode` is
   refused on every endpoint.
+- The next three items change settings: none of them applies to an AWS Marketplace subscription for
+  now (step 4).
 - By default, or with `--turn-detector` without a number, the turn detector gets as many GPUs as serve every stream, but
   never more than run the model: at the default streams per GPU half of an 8-GPU instance type, 3
   with word timestamps, where on `ml.p5.48xlarge` some streams then go without it (`plan` says how

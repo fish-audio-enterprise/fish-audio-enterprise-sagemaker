@@ -22,7 +22,9 @@ figure for every use, under the lowest case measured: what a GPU carries depends
 drafts and how much of the time speakers talk (fewer when they talk more). Load-test traffic like your
 clients' to find the limit for your use (README, Capacity) and set --sessions-per-gpu from it. The turn
 detector's (--turn-detector-sessions) is what its GPU's memory holds: a higher number serves no more.
-configure takes the whole set, as create does: a setting left out goes back to its default.
+configure takes the whole set, as create does: a setting left out goes back to its default. A model
+package from an AWS Marketplace subscription takes no settings for now: it runs the defaults
+(transcribe-stream-2-20261222c and later), so plan instances on them.
 
 What an instance takes at the defaults, as plan prints it:
 
@@ -48,6 +50,7 @@ each of its reserved blocks ends, and the endpoint stops serving.
 from __future__ import annotations
 
 import argparse
+import re
 import time
 
 from botocore.exceptions import ClientError, WaiterError
@@ -82,6 +85,11 @@ ON = {"on", "1", "true", "yes"}
 BEFORE = "deploy-py-before"
 PER_GPU = "deploy-py-per-gpu"
 PER_TURN_GPU = "deploy-py-per-turn-detector-gpu"
+# On a version whose model was given no settings, which runs the image's defaults (are_image_defaults).
+IMAGE_DEFAULTS = "deploy-py-image-defaults"
+# The first version whose image applies the default settings itself, as a model of an AWS Marketplace
+# subscription, which takes none, needs.
+FIRST_IMAGE_DEFAULTS = "20261222c"
 
 
 class Endpoint:
@@ -182,12 +190,28 @@ class Endpoint:
         per_turn_gpu: int = 0,
     ) -> str:
         version = f"{self.name}-{time.strftime('%Y%m%d%H%M%S', time.gmtime())}"
-        self._sagemaker.create_model(
-            ModelName=version,
-            ExecutionRoleArn=role,
-            PrimaryContainer={"ModelPackageName": model_package, "Environment": settings},
-            EnableNetworkIsolation=True,
-        )
+        model = {"ModelName": version, "ExecutionRoleArn": role, "EnableNetworkIsolation": True}
+        container = {"ModelPackageName": model_package}
+        # Settings the version's image applies by itself go unsent: a model of an AWS Marketplace
+        # subscription takes no environment, not even an empty one.
+        defaults = are_image_defaults(instance_type, settings, per_gpu, per_turn_gpu)
+        given = bool(settings) and not (defaults and has_image_defaults(instance_type, model_package))
+        try:
+            environment = {"Environment": settings} if given else {}
+            self._sagemaker.create_model(**model, PrimaryContainer={**container, **environment})
+        except ClientError as error:
+            if "subscribed from AWS Marketplace" not in str(error):
+                raise
+            if defaults:
+                raise SystemExit(
+                    f"Without settings this version has no turn detector: use transcribe-stream-2-"
+                    f"{FIRST_IMAGE_DEFAULTS} or later, whose image turns it on itself"
+                ) from None
+            raise SystemExit(
+                "An AWS Marketplace subscription takes no settings for now: it runs the defaults. Create "
+                "without settings; configure has nothing to change on it; before update moves an endpoint "
+                "with settings to it, run configure with none (README, Settings)"
+            ) from None
         variant = {
             "VariantName": VARIANT,
             "ModelName": version,
@@ -209,6 +233,8 @@ class Endpoint:
         ]
         if before:
             tags.append({"Key": BEFORE, "Value": before})
+        if not given:
+            tags.append({"Key": IMAGE_DEFAULTS, "Value": "true"})
         self._sagemaker.create_endpoint_config(EndpointConfigName=version, ProductionVariants=[variant], Tags=tags)
         return version
 
@@ -221,8 +247,22 @@ class Endpoint:
         return {tag["Key"]: tag["Value"] for tag in tags}
 
     def _settings(self) -> dict:
-        model = self._running()["ProductionVariants"][0]["ModelName"]
-        return self._sagemaker.describe_model(ModelName=model)["PrimaryContainer"].get("Environment", {})
+        """The running version's settings: those its model was given, the rest the image's defaults. On
+        eight GPUs an image older than FIRST_IMAGE_DEFAULTS has none for the turn detector: left out, it
+        meant none, or one GPU for it."""
+        running = self._running()
+        variant = running["ProductionVariants"][0]
+        if self._tags(running).get(IMAGE_DEFAULTS):
+            return placed(variant["InstanceType"], {})
+        container = self._sagemaker.describe_model(ModelName=variant["ModelName"])["PrimaryContainer"]
+        given = container.get("Environment", {})
+        if has_image_defaults(variant["InstanceType"], container.get("ModelPackageName", "")):
+            return placed(variant["InstanceType"], given)
+        if GPUS.get(variant["InstanceType"], ("", 1))[1] > 1:
+            given = {"AIO_ATD": "off", **given}
+            if given["AIO_ATD"] in ON:
+                given = {"AIO_ATD_GPUS": "1", **given}
+        return given
 
     def _switch(self, version: str) -> None:
         """SageMaker starts a second set of instances on this version, moves new streams to it at
@@ -295,6 +335,25 @@ def gpu_plan(instance_type: str, settings: dict, per_gpu: int = 0) -> tuple[str,
 
 def turn_detector_serves(gpu: str, turn: int, settings: dict, per_turn_gpu: int = 0) -> int:
     return turn * int(settings.get("ATD_CONCURRENCY") or per_turn_gpu or TURN_DETECTOR_STREAMS[gpu])
+
+
+def are_image_defaults(instance_type: str, settings: dict, per_gpu: int = 0, per_turn_gpu: int = 0) -> bool:
+    """Whether the settings are what the image does with none given (its aio-gpu-layout.sh, from
+    FIRST_IMAGE_DEFAULTS on): the turn detector on four of eight GPUs, and its model package's streams
+    per GPU. A subscription's model, which takes no settings, gets these."""
+    gpu, count = GPUS[instance_type]
+    image = {"AIO_ATD": "off", "AIO_ALIGNER": "off", "AIO_SESSIONS_PER_GPU": str(per_gpu or STREAMS_PER_GPU[gpu])}
+    if count >= 8:
+        turn = str(per_turn_gpu or TURN_DETECTOR_STREAMS[gpu])
+        image |= {"AIO_ATD": "on", "AIO_ATD_GPUS": "4", "ATD_CONCURRENCY": turn}
+    return {**image, **settings} == image
+
+
+def has_image_defaults(instance_type: str, model_package: str) -> bool:
+    """Whether the version's image applies are_image_defaults' settings itself: every version on one GPU,
+    and with eight, FIRST_IMAGE_DEFAULTS and later (the version is in the package's name)."""
+    dated = re.search(r"-(20\d{6}[a-z]?)-", model_package)
+    return GPUS[instance_type][1] == 1 or bool(dated and dated.group(1) >= FIRST_IMAGE_DEFAULTS)
 
 
 def placed(instance_type: str, settings: dict, per_gpu: int = 0, per_turn_gpu: int = 0) -> dict:
