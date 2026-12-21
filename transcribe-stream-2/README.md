@@ -66,10 +66,10 @@ GPUs and the streams the instance takes at once.
 
 | Setting | What | Default |
 | --- | --- | --- |
-| `--turn-detector [GPUS]` | The turn detector model, on GPUs of its own: 2, or the number given (1 to 4). Turns end sooner, with `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) | off |
+| `--turn-detector [GPUS]` | The turn detector model, on GPUs of its own: as many as serve every stream but never more than run the model, or the number given (1 to 4). Turns end sooner, with `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) | off |
 | `--word-timestamps` | Each word's start and end, and `results.primary_speaker`, on a GPU of its own; a client asks for timestamps with `"results": {"ignore_timestamps": false}` in its `config` | off |
-| `--sessions-per-gpu <n>` | Streams each GPU that runs the model takes at once, from clients that ask for no drafts | H200 80, H100 48, B300 112 |
-| `--turn-detector-sessions <n>` | Streams each of the turn detector's GPUs serves at once | H200 and H100 160, B300 400 |
+| `--sessions-per-gpu <n>` | Streams each GPU that runs the model takes at once | H200 135, H100 75, B300 300 |
+| `--turn-detector-sessions <n>` | Streams each of the turn detector's GPUs serves at once: what its memory holds, so a higher number serves no more and `plan` counts streams it does not serve | H200 200, H100 90, B300 400 |
 
 The turn detector and word timestamps need an 8-GPU instance type. The remaining GPUs run the model,
 and an instance takes what they take together; `scale` adds an instance when the streams on each pass
@@ -77,32 +77,33 @@ three quarters of it. At the defaults, an instance takes:
 
 | Instance type | Nothing on | `--turn-detector` | `--turn-detector --word-timestamps` |
 | --- | --- | --- | --- |
-| `ml.p5en.48xlarge`, 8 H200 (the default) | 640 | 480, 320 with the turn detector | 400, 320 with the turn detector |
-| `ml.p5.48xlarge`, 8 H100 | 384 | 288, all with it | 240, all with it |
-| `ml.p6-b300.48xlarge`, 8 B300 | 896 | 672, all with it | 560, all with it |
-| `ml.p5.4xlarge`, 1 H100 | 48 | needs 8 GPUs | needs 8 GPUs |
+| `ml.p5en.48xlarge`, 8 H200 (the default) | 1080 | 540, the turn detector on 4 GPUs | 540, the turn detector on 3 |
+| `ml.p5.48xlarge`, 8 H100 | 600 | 300, on 4 | 300, on 3: 270 with the turn detector |
+| `ml.p6-b300.48xlarge`, 8 B300 | 2400 | 1200, on 4 | 1200, on 3 |
+| `ml.p5.4xlarge`, 1 H100 | 75 | needs 8 GPUs | needs 8 GPUs |
 
-`--turn-detector` gives the turn detector 2 GPUs, and a number gives it that many. A stream that
-starts while they serve all they can has no turn detector for its whole session: its turns end about
-a second later, with no `eager_end_of_turn`, and every turn is the caller's, a backchannel or a TV in
-the background too; nothing tells the client. 2 GPUs serve every stream on `ml.p5.48xlarge` and `ml.p6-b300.48xlarge`. On
-`ml.p5en.48xlarge` they serve 320 of the 480 streams an instance takes: at 360, where `scale` adds an
-instance, about 40 streams have none, and at 480, 160. `--turn-detector 3` serves every one of the
-400 streams an instance then takes, for about a fifth more instances for the same calls. Try both with
-your own calls (see [Capacity](#capacity)).
+`--turn-detector` gives the turn detector as many GPUs as serve every stream the model's GPUs take,
+but never more than run the model: the model's GPUs come first. A number gives it that many. A stream
+that starts while they serve all they can has no turn detector for its whole session: its turns end,
+on the CPU, about a second later, with no `eager_end_of_turn`, and every turn is the caller's, a
+backchannel or a TV in the background too; nothing tells the client. Fewer GPUs take more streams an
+instance, and not every one of them gets the turn detector: `python deploy.py plan --turn-detector 3`
+prints 675 on `ml.p5en.48xlarge`, 600 with the turn detector. Try both with your own calls (see
+[Capacity](#capacity)).
 
 `python deploy.py plan` with your settings prints what an instance takes and how many of them the
-turn detector serves, and deploys nothing; `create` prints the same before it deploys. Clients that
-ask for drafts (`"results": {"drafts": true}`) need about half the `--sessions-per-gpu`:
-`python deploy.py plan --turn-detector --sessions-per-gpu 40` prints 240 on `ml.p5en.48xlarge`, every
-one with the turn detector.
+turn detector serves, and deploys nothing; `create` prints the same before it deploys. The streams
+per GPU are one default for every use, under the lowest case we measured: what a GPU carries depends
+on the turn detector, drafts and how much of the time speakers talk (fewer when they talk more).
+Load-test traffic like your clients' to find the limit for your use ([Capacity](#capacity)), and set
+`--sessions-per-gpu` from it.
 
 `configure` gives a running endpoint other settings, and its scaling follows. It takes the whole set,
-as `create` does: a setting left out goes back to its default. To halve the streams per GPU of an
-H200 endpoint with no other settings, for clients that ask for drafts:
+as `create` does: a setting left out goes back to its default. To take 150 streams per GPU on an
+H200 endpoint with no other settings, once your test showed it serves them well:
 
 ```bash
-python deploy.py configure --sessions-per-gpu 40
+python deploy.py configure --sessions-per-gpu 150
 ```
 
 ## Capacity
@@ -111,8 +112,12 @@ An instance refuses streams past the number `create` prints, and scaling works f
 many streams it serves well depends on your audio and on what your clients ask for, so measure it
 with your own traffic before you plan for many: hold the endpoint at one instance (`scale --min 1
 --max 1`) and add streams of your own recordings until the time from the end of a turn to its
-`committed` message is longer than you accept. Measure on settings where the turn detector, if on,
-serves every stream (`plan` says so): past what it serves, turns end about a second later at any load.
+`committed` message is longer than you accept, or until turns start to fail (an `error` of
+`error_type` `engine_error`, which `realtime.mjs` prints as `error 500`, `503` or `504`, then a
+`committed` with `degraded: true`). The instance refuses streams past its number: to go above the
+default, raise `--sessions-per-gpu` with `configure` first, with your other settings. Measure on
+settings where the turn detector, if on, serves every stream (`plan` says so): past what it serves,
+turns end about a second later at any load.
 Copies of `realtime.mjs` send recordings at the speed they were spoken, but print no timings. Take a
 total below that point, divide it by the GPUs that ran the model in that test (`plan` prints how
 many), round down, and set the result as `--sessions-per-gpu` with `configure`, with the other
@@ -152,7 +157,11 @@ in progress end at their next pause, or within 15 seconds with the words so far,
 connects them again. Each waits until the endpoint is in service, about 15 minutes, and only then
 points the scaling at the new version: if you stop it sooner, run `scale` again once the endpoint is
 in service. Take `deploy.py` from this repository again before `update`: the new version's
-streams per GPU come from its table. If the new version takes fewer streams per instance (the turn
+streams per GPU come from its table. `update` keeps the turn detector's GPUs: with the turn detector
+on, `plan` with your settings and `--instance-type` shows the split the new version's streams per GPU
+call for, and if it differs from what `update` printed, `configure` with those settings moves to it
+(if it takes fewer streams an instance, raise `scale --min` first, as below). If the new version takes
+fewer streams per instance (the turn
 detector turned on, or fewer per GPU), the same number of instances cannot take back every call:
 raise `scale --min` first, switch once `aws sagemaker describe-endpoint --endpoint-name <endpoint name>`
 shows `InService` with the added instances, then run `scale` again with the `--min` you want.
@@ -178,6 +187,8 @@ and an endpoint configuration, are free and stay.
 | `create` stops with `WaiterError`, and `FailureReason` names something else | The container did not start | Read its log in CloudWatch, `/aws/sagemaker/Endpoints/<endpoint name>`. An endpoint made without `deploy.py` needs the GPU driver and the two timeouts that [Deploy](#deploy) names |
 | Opening a stream fails before any message arrives | The instance it reached is at its limit of streams, or stopping | Try again, as the client does; if it goes on, raise `--max` with `scale`, and the quota with it |
 | An `error` with `error_type` `invalid_config` says `results.primary_speaker is not supported by this model` | Word timestamps are off: a `config` with `results.primary_speaker`, of any value, is refused | Deploy with `--word-timestamps`, or leave the field out |
+| An `error` with `error_type` `invalid_config` says `results.diarization_mode is not supported by this model` | This endpoint does not take the field, of any value | Leave it out |
+| Some turns come with an `error` of `error_type` `engine_error`, then a `committed` with `degraded: true` | The turn's final pass failed: under load, most often because the GPUs take more streams than they hold | Read the instance's log in CloudWatch; if it comes with your busiest hours, lower `--sessions-per-gpu` with `configure`, with your other settings |
 | A stream closes after 30 seconds | No message for 30 seconds | Send `keepalive` while no audio is sent |
 | A session ends at 29 minutes | The model's limit for a session (`max_session_ms` in `session_started`); SageMaker ends a stream at 30 | Continue on a new stream before then, as the client does |
 
