@@ -9,27 +9,30 @@
     python deploy.py back                                         to the version before
     python deploy.py delete
 
-Settings: --turn-detector takes GPUs of its own: 2, or the number given (1 to 4). Each of them serves
-a set number of streams (--turn-detector-sessions), and a stream that starts while they serve all
-they can has no turn detector for its whole session: its turns end about a second later, with no
-eager end of turn, and every turn is the caller's, a backchannel such as "mm-hm" or a TV in the
-background too. 2 serve every stream on ml.p5.48xlarge and ml.p6-b300.48xlarge. On ml.p5en.48xlarge
-they serve 320 of the 480 streams an instance takes; --turn-detector 3 serves every one of the 400 it
-then takes, for about a fifth more instances for the same calls. --word-timestamps takes one more
-GPU. Both need an 8-GPU instance type. Every other GPU runs the model, and an instance takes what they
-take together. Change what a GPU takes with --sessions-per-gpu (about half for clients that ask for
-drafts). configure takes the whole set, as create does: a setting left out goes back to its default.
+Settings: --turn-detector takes GPUs of its own: as many as serve every stream the model's GPUs take,
+but never more than run the model, or the number given (1 to 4). Each of them serves a set number of
+streams (--turn-detector-sessions), and a stream that starts while they serve all they can has no turn
+detector for its whole session: its turns end, on the CPU, about a second later, with no eager end of
+turn, and every turn is the caller's, a backchannel such as "mm-hm" or a TV in the background too.
+--word-timestamps takes one more GPU. Both need an 8-GPU instance type. Every other GPU runs the model,
+and an instance takes what they take together. What a GPU takes by default (--sessions-per-gpu) is one
+figure for every use, under the lowest case measured: what a GPU carries depends on the turn detector,
+drafts and how much of the time speakers talk (fewer when they talk more). Load-test traffic like your
+clients' to find the limit for your use (README, Capacity) and set --sessions-per-gpu from it. The turn
+detector's (--turn-detector-sessions) is what its GPU's memory holds: a higher number serves no more.
+configure takes the whole set, as create does: a setting left out goes back to its default.
 
 What an instance takes at the defaults, as plan prints it:
 
-    python deploy.py plan                                          ml.p5en.48xlarge, 8 H200: 640
-    python deploy.py plan --turn-detector                          480, 320 with the turn detector
-    python deploy.py plan --turn-detector 3                        400, all with the turn detector
-    python deploy.py plan --turn-detector --word-timestamps        400, 320 with the turn detector
-    python deploy.py plan --turn-detector --sessions-per-gpu 40    240, all: clients that ask for drafts
-    python deploy.py plan --instance-type ml.p5.48xlarge --turn-detector         8 H100: 288, all
-    python deploy.py plan --instance-type ml.p6-b300.48xlarge --turn-detector    8 B300: 672, all
-    python deploy.py plan --instance-type ml.p5.4xlarge                          1 H100: 48
+    python deploy.py plan                                          ml.p5en.48xlarge, 8 H200: 1080
+    python deploy.py plan --turn-detector                          540, all with the turn detector (4 GPUs)
+    python deploy.py plan --turn-detector 3                        675, 600 with the turn detector
+    python deploy.py plan --turn-detector --word-timestamps        540, all with the turn detector (3 GPUs)
+    python deploy.py plan --instance-type ml.p5.48xlarge --turn-detector         8 H100: 300, all
+    python deploy.py plan --instance-type ml.p6-b300.48xlarge --turn-detector    8 B300: 1200, all
+    python deploy.py plan --instance-type ml.p5.48xlarge --turn-detector --word-timestamps
+                                                                   300, 270 with the turn detector (3 GPUs)
+    python deploy.py plan --instance-type ml.p5.4xlarge                          1 H100: 75
 
 The model package ARN comes from your AWS Marketplace subscription and names a version in one
 region. The role is one SageMaker can assume, with the AmazonSageMakerFullAccess policy.
@@ -53,23 +56,27 @@ MACHINE_IMAGE = "al2023-ami-sagemaker-inference-gpu-4-1"
 # What the image does with an instance's GPUs (its aio-gpu-layout.sh; the two agree): the turn
 # detector and word timestamps take theirs, every other GPU runs the model and takes
 # STREAMS_PER_GPU, and each of the turn detector's serves TURN_DETECTOR_STREAMS of those streams.
+# STREAMS_PER_GPU is one figure for every use, under the lowest case measured (on a B300 lower still:
+# an instance's streams share its CPU); TURN_DETECTOR_STREAMS is what that GPU's memory holds.
 GPUS = {
     "ml.p5en.48xlarge": ("H200", 8),
     "ml.p5.48xlarge": ("H100", 8),
     "ml.p5.4xlarge": ("H100", 1),
     "ml.p6-b300.48xlarge": ("B300", 8),
 }
-STREAMS_PER_GPU = {"H200": 80, "H100": 48, "B300": 112}
-TURN_DETECTOR_STREAMS = {"H200": 160, "H100": 160, "B300": 400}
+STREAMS_PER_GPU = {"H200": 135, "H100": 75, "B300": 300}
+TURN_DETECTOR_STREAMS = {"H200": 200, "H100": 90, "B300": 400}
 # Another instance is added when the streams on each pass this share of what one takes; it is
 # ready about 10 minutes later.
 SCALE_AT = 0.75
 # What the image takes for a switch that is on (its aio_switch).
 ON = {"on", "1", "true", "yes"}
 # A version's tags: the version it replaced, which back returns to, and the streams a GPU of its model
-# package takes by default, which its plan and scaling use (a later deploy.py may know another number).
+# package takes by default and a GPU of its turn detector serves, which its plan, split and scaling use
+# (a later deploy.py may know other numbers).
 BEFORE = "deploy-py-before"
 PER_GPU = "deploy-py-per-gpu"
+PER_TURN_GPU = "deploy-py-per-turn-detector-gpu"
 
 
 class Endpoint:
@@ -85,6 +92,8 @@ class Endpoint:
     def create(
         self, model_package: str, role: str, instance_type: str, settings: dict, reservation: str | None = None
     ) -> None:
+        settings = placed(instance_type, settings)
+        show(instance_type, settings)
         capacity = None
         if reservation is not None:  # an empty ARN is refused, not deployed on demand
             capacity = {"CapacityReservationPreference": "capacity-reservations-only", "MlReservationArn": reservation}
@@ -132,11 +141,15 @@ class Endpoint:
         running = self._running()
         variant = running["ProductionVariants"][0]
         model = self._sagemaker.describe_model(ModelName=variant["ModelName"])
-        per_gpu = int(self._tags(running).get(PER_GPU, 0))  # the same model package: its own default
-        show(variant["InstanceType"], settings, per_gpu)
+        tags = self._tags(running)  # the same model package: its own defaults
+        per_gpu, per_turn_gpu = int(tags.get(PER_GPU, 0)), int(tags.get(PER_TURN_GPU, 0))
+        settings = placed(variant["InstanceType"], settings, per_gpu, per_turn_gpu)
+        show(variant["InstanceType"], settings, per_gpu, per_turn_gpu)
         package, role = model["PrimaryContainer"]["ModelPackageName"], model["ExecutionRoleArn"]
         before, capacity = running["EndpointConfigName"], variant.get("CapacityReservationConfig")
-        self._switch(self._add_version(package, role, variant["InstanceType"], settings, before, per_gpu, capacity))
+        self._switch(
+            self._add_version(package, role, variant["InstanceType"], settings, before, per_gpu, capacity, per_turn_gpu)
+        )
 
     def back(self) -> None:
         """To the version the running one replaced: never to one that did not start, or that back left."""
@@ -159,6 +172,7 @@ class Endpoint:
         before: str = "",
         per_gpu: int = 0,
         capacity: dict | None = None,
+        per_turn_gpu: int = 0,
     ) -> str:
         version = f"{self.name}-{time.strftime('%Y%m%d%H%M%S', time.gmtime())}"
         self._sagemaker.create_model(
@@ -181,7 +195,11 @@ class Endpoint:
         }
         if capacity:
             variant["CapacityReservationConfig"] = capacity
-        tags = [{"Key": PER_GPU, "Value": str(per_gpu or STREAMS_PER_GPU[GPUS[instance_type][0]])}]
+        gpu = GPUS[instance_type][0]
+        tags = [
+            {"Key": PER_GPU, "Value": str(per_gpu or STREAMS_PER_GPU[gpu])},
+            {"Key": PER_TURN_GPU, "Value": str(per_turn_gpu or TURN_DETECTOR_STREAMS[gpu])},
+        ]
         if before:
             tags.append({"Key": BEFORE, "Value": before})
         self._sagemaker.create_endpoint_config(EndpointConfigName=version, ProductionVariants=[variant], Tags=tags)
@@ -253,18 +271,36 @@ def gpu_plan(instance_type: str, settings: dict, per_gpu: int = 0) -> tuple[str,
     return gpu, turn, timestamps, model, streams
 
 
-def turn_detector_serves(gpu: str, turn: int, settings: dict) -> int:
-    return turn * int(settings.get("ATD_CONCURRENCY") or TURN_DETECTOR_STREAMS[gpu])
+def turn_detector_serves(gpu: str, turn: int, settings: dict, per_turn_gpu: int = 0) -> int:
+    return turn * int(settings.get("ATD_CONCURRENCY") or per_turn_gpu or TURN_DETECTOR_STREAMS[gpu])
 
 
-def show(instance_type: str, settings: dict, per_gpu: int = 0) -> None:
+def placed(instance_type: str, settings: dict, per_gpu: int = 0, per_turn_gpu: int = 0) -> dict:
+    """The settings, with the turn detector's GPUs when it is on without a number: the fewest that serve
+    every stream the model's GPUs take, but never more than run the model. Past what they serve, a
+    stream ends its turns with rt-asr's own model, on the CPU."""
+    if settings.get("AIO_ATD") not in ON or "AIO_ATD_GPUS" in settings or instance_type not in GPUS:
+        return settings  # gpu_plan() names the instance types it knows
+    gpu, count = GPUS[instance_type]
+    shared = count - (1 if settings.get("AIO_ALIGNER") in ON else 0)  # the model's and the turn detector's
+    per_model_gpu = int(settings.get("AIO_SESSIONS_PER_GPU") or per_gpu or STREAMS_PER_GPU[gpu])
+    most = max(1, shared // 2)
+
+    def serves_all(turn: int) -> bool:
+        return turn_detector_serves(gpu, turn, settings, per_turn_gpu) >= (shared - turn) * per_model_gpu
+
+    turn = next((n for n in range(1, most) if serves_all(n)), most)
+    return {**settings, "AIO_ATD_GPUS": str(turn)}
+
+
+def show(instance_type: str, settings: dict, per_gpu: int = 0, per_turn_gpu: int = 0) -> None:
     gpu, turn, timestamps, model, streams = gpu_plan(instance_type, settings, per_gpu)
     print(
         f"{instance_type}, {GPUS[instance_type][1]} {gpu}: the model on {model}, the turn detector on {turn}, "
         f"word timestamps on {timestamps}; each instance takes {streams} streams at once"
     )
     if turn:
-        served = turn_detector_serves(gpu, turn, settings)
+        served = turn_detector_serves(gpu, turn, settings, per_turn_gpu)
         if served >= streams:
             print("the turn detector serves every one of them")
         else:
@@ -280,9 +316,9 @@ def positive(value: str) -> int:
 
 def settings(args: argparse.Namespace) -> dict:
     chosen = {}
-    if args.turn_detector:
+    if args.turn_detector is not None:
         chosen["AIO_ATD"] = "on"
-        if args.turn_detector > 1:
+        if args.turn_detector:  # 0: as many as placed() gives, once the instance type is known
             chosen["AIO_ATD_GPUS"] = str(args.turn_detector)
     if args.word_timestamps:
         chosen["AIO_ALIGNER"] = "on"
@@ -302,11 +338,33 @@ def arguments() -> argparse.Namespace:
     version.add_argument("--model-package", required=True)
     version.add_argument("--role", required=True)
     chosen = argparse.ArgumentParser(add_help=False)
-    # Without a number, 2 GPUs: what they serve on each instance type is in the module docstring.
-    chosen.add_argument("--turn-detector", nargs="?", const=2, type=int, choices=(1, 2, 3, 4), metavar="GPUS")
-    chosen.add_argument("--word-timestamps", action="store_true")
-    chosen.add_argument("--sessions-per-gpu", type=positive)
-    chosen.add_argument("--turn-detector-sessions", type=positive)
+    # Without a number, as many GPUs as serve every stream: placed().
+    chosen.add_argument(
+        "--turn-detector",
+        nargs="?",
+        const=0,
+        type=int,
+        choices=(1, 2, 3, 4),
+        metavar="GPUS",
+        help="the turn detector, on GPUs of its own: as many as serve every stream but never more than run the model, "
+        "or GPUS (1 to 4)",
+    )
+    chosen.add_argument(
+        "--word-timestamps",
+        action="store_true",
+        help="word timestamps and results.primary_speaker, on a GPU of its own",
+    )
+    chosen.add_argument(
+        "--sessions-per-gpu",
+        type=positive,
+        help="streams each GPU that runs the model takes; the default is one figure for every use: load-test yours "
+        "(README, Capacity)",
+    )
+    chosen.add_argument(
+        "--turn-detector-sessions",
+        type=positive,
+        help="streams each turn detector GPU serves; the default is what its memory holds: a higher number serves no more",
+    )
     machine = argparse.ArgumentParser(add_help=False)
     machine.add_argument("--instance-type", default="ml.p5en.48xlarge", choices=tuple(GPUS))
     commands.add_parser("plan", parents=[machine, chosen])
@@ -328,13 +386,11 @@ def arguments() -> argparse.Namespace:
 def main() -> None:
     args = arguments()
     if args.command == "plan":  # before any AWS client: it needs no account or region
-        show(args.instance_type, settings(args))
+        show(args.instance_type, placed(args.instance_type, settings(args)))
         return
     endpoint = Endpoint(args.name, args.region)
     if args.command == "create":
-        chosen = settings(args)
-        show(args.instance_type, chosen)
-        endpoint.create(args.model_package, args.role, args.instance_type, chosen, args.reservation)
+        endpoint.create(args.model_package, args.role, args.instance_type, settings(args), args.reservation)
     elif args.command == "update":
         endpoint.update(args.model_package, args.role)
     elif args.command == "configure":

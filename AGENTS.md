@@ -45,15 +45,29 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
 - `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) need the turn
   detector (`--turn-detector`); word timestamps and `results.primary_speaker` need
   `--word-timestamps`. Both need an 8-GPU instance type. Without word timestamps, a `config` with
-  `results.primary_speaker`, of any value, is refused.
-- `--turn-detector` without a number gives the turn detector 2 GPUs. That serves every stream on
-  `ml.p5.48xlarge` and `ml.p6-b300.48xlarge`, but on `ml.p5en.48xlarge` only 320 of the 480 an
-  instance takes: a stream past those has no turn detector for its whole session, so its turns end
-  about a second later, with no `eager_end_of_turn`, and every turn is the caller's, a backchannel or
-  a TV in the background too. There, ask the person which they want: `--turn-detector 3` gives every
-  stream the turn detector, with fewer streams an instance (`plan` prints both, with their other
-  settings).
-- Clients that ask for drafts need about half the default `--sessions-per-gpu`.
+  `results.primary_speaker`, of any value, is refused; a `config` with `results.diarization_mode` is
+  refused on every endpoint.
+- `--turn-detector` without a number gives the turn detector as many GPUs as serve every stream, but
+  never more than run the model: at the default streams per GPU half of an 8-GPU instance type, 3
+  with word timestamps, where on `ml.p5.48xlarge` some streams then go without it (`plan` says how
+  many).
+  A stream past what the turn detector serves has none for its whole session: its turns end, on the
+  CPU, about a second later, with no `eager_end_of_turn`, and every turn is the caller's, a
+  backchannel or a TV in the background too. A smaller number takes more streams an instance, and
+  not every one of them gets the turn detector: ask the person which they want (`plan` prints both,
+  with their other settings).
+- The default streams per GPU are one figure for every use, under the lowest case measured: a GPU
+  carries more or fewer with the turn detector, drafts and how much of the time speakers talk (fewer
+  when they talk more). The person load-tests traffic like their clients' (README, Capacity) to find
+  the limit for their use, and sets `--sessions-per-gpu` from it. Leave `--turn-detector-sessions`
+  at its default, what the turn detector's memory holds: a higher number serves no more, and `plan`
+  then counts streams it does not serve. `engine_error` followed by a `committed` with `degraded:
+  true` is a turn whose final pass failed: read the instance's log in CloudWatch first, and lower
+  `--sessions-per-gpu` only when the failures come with the busiest hours.
+- `update` keeps the turn detector's GPUs. With the turn detector on, run `plan` with the person's
+  settings and `--instance-type` afterwards: if the split it shows differs from what `update`
+  printed, ask the person, and `configure` with those settings moves to it (raise `scale --min`
+  first if it takes fewer streams an instance). A number of GPUs the person chose is theirs to keep.
 - `configure` replaces the whole set of settings, and `scale` its `--never-scale-in`: repeat every
   one to keep.
 - A SageMaker training plan the person bought, of an instance type `deploy.py` takes, goes on the
