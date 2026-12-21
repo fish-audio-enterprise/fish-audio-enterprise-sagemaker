@@ -15,7 +15,9 @@ An AI coding assistant can start from [`AGENTS.md`](../AGENTS.md).
 
 ## Deploy
 
-1. Subscribe on AWS Marketplace, then copy the model package ARN of the version and AWS Region you want.
+1. Subscribe on AWS Marketplace, which needs no approval from us, then copy the model package ARN of the
+   version and AWS Region you want. If the product page does not open for your AWS account, send the
+   account's 12-digit ID to support@fish.audio.
 2. Ask for an endpoint quota of the instance type you run, `<instance type> for endpoint usage` in
    Service Quotas: `ml.p5en.48xlarge` for eight H200 (the default), `ml.p5.48xlarge` for eight H100,
    `ml.p5.4xlarge` for one H100, or `ml.p6-b300.48xlarge` for eight B300. Updating an endpoint starts a
@@ -23,12 +25,13 @@ An AI coding assistant can start from [`AGENTS.md`](../AGENTS.md).
 3. A role SageMaker can assume, with the `AmazonSageMakerFullAccess` policy.
 
 ```bash
-pip install --upgrade boto3
+pip install --upgrade "boto3[crt]"
 python deploy.py create --model-package <arn> --role <arn>
 python deploy.py scale --min 1 --max 4
 ```
 
-`create` runs the endpoint `transcribe-stream-2` on `ml.p5en.48xlarge`, in the region your AWS
+boto3 needs its `crt` extra to use credentials from `aws login`. `create` runs the endpoint
+`transcribe-stream-2` on `ml.p5en.48xlarge`, in the region your AWS
 configuration names; `--instance-type` picks another of the four, and `--name` and `--region`, before
 the command, another name and region (`python deploy.py --region us-west-2 create ...`); give them to
 every later command too. Put the
@@ -76,7 +79,9 @@ GPUs and the streams the instance takes at once.
 | `--turn-detector-sessions <n>` | Streams each of the turn detector's GPUs serves at once: what its memory holds, so a higher number serves no more and `plan` counts streams it does not serve | H200 200, H100 90, B300 400 |
 
 The turn detector and word timestamps need an 8-GPU instance type: `ml.p5.4xlarge` has neither, and
-suits trying the model out. The remaining GPUs run the model,
+suits trying the model out. Without the turn detector, a voice-activity model alone starts each turn,
+and it can miss whole turns of some robotic, formant-synthesis voices; natural speech is fine. The
+remaining GPUs run the model,
 and an instance takes what they take together; `scale` adds an instance when the streams on each pass
 three quarters of it. At the defaults, an instance takes:
 
@@ -140,7 +145,9 @@ messages of the Fish Audio realtime speech-to-text API, MessagePack-encoded: a `
 they go over the stream, with no API key and no model header, and some need a setting above. A stream
 that carries no message for 30 seconds is closed: while no audio is sent, send `keepalive`. The stream
 goes to `runtime.sagemaker.<region>.amazonaws.com` on port 8443, not 443: let it through your
-firewalls and proxies.
+firewalls and proxies. Open the streams from your backend, in the endpoint's region, with credentials
+allowed `sagemaker:InvokeEndpointWithBidirectionalStream` on the endpoint: from another continent the
+network adds hundreds of milliseconds. Your end users never call the endpoint.
 
 Text is written by default, numbers and symbols as written ("$25"); `"results": {"text_format":
 "spoken"}` in the `config` gives it as spoken. Drafts come by default: the text of a turn while it is
