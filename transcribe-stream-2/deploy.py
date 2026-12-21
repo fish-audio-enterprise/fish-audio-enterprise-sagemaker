@@ -9,12 +9,14 @@
     python deploy.py back                                         to the version before
     python deploy.py delete
 
-Settings: --turn-detector takes GPUs of its own: as many as serve every stream the model's GPUs take,
-but never more than run the model, or the number given (1 to 4). Each of them serves a set number of
-streams (--turn-detector-sessions), and a stream that starts while they serve all they can has no turn
-detector for its whole session: its turns end, on the CPU, about a second later, with no eager end of
-turn, and every turn is the caller's, a backchannel such as "mm-hm" or a TV in the background too.
---word-timestamps takes one more GPU. Both need an 8-GPU instance type. Every other GPU runs the model,
+Settings: on the 8-GPU instance types the turn detector is on by default, on GPUs of its own: as many
+as serve every stream the model's GPUs take, but never more than run the model, or the number
+--turn-detector gives (1 to 4). Each of them serves a set number of streams (--turn-detector-sessions),
+and a stream that starts while they serve all they can has no turn detector for its whole session: its
+turns end, on the CPU, about a second later, with no eager end of turn, and every turn is the caller's,
+a backchannel such as "mm-hm" or a TV in the background too. --no-turn-detector leaves it off: an
+instance then takes about twice the streams, all of them so. The one-GPU ml.p5.4xlarge has no room for
+it. --word-timestamps takes one more GPU, on an 8-GPU instance type. Every other GPU runs the model,
 and an instance takes what they take together. What a GPU takes by default (--sessions-per-gpu) is one
 figure for every use, under the lowest case measured: what a GPU carries depends on the turn detector,
 drafts and how much of the time speakers talk (fewer when they talk more). Load-test traffic like your
@@ -24,15 +26,15 @@ configure takes the whole set, as create does: a setting left out goes back to i
 
 What an instance takes at the defaults, as plan prints it:
 
-    python deploy.py plan                                          ml.p5en.48xlarge, 8 H200: 1080
-    python deploy.py plan --turn-detector                          540, all with the turn detector (4 GPUs)
-    python deploy.py plan --turn-detector 3                        675, 600 with the turn detector
-    python deploy.py plan --turn-detector --word-timestamps        540, all with the turn detector (3 GPUs)
-    python deploy.py plan --instance-type ml.p5.48xlarge --turn-detector         8 H100: 300, all
-    python deploy.py plan --instance-type ml.p6-b300.48xlarge --turn-detector    8 B300: 1200, all
-    python deploy.py plan --instance-type ml.p5.48xlarge --turn-detector --word-timestamps
-                                                                   300, 270 with the turn detector (3 GPUs)
-    python deploy.py plan --instance-type ml.p5.4xlarge                          1 H100: 75
+    python deploy.py plan                                ml.p5en.48xlarge, 8 H200: 540, all with the turn detector (4 GPUs)
+    python deploy.py plan --turn-detector 3              675, 600 with the turn detector
+    python deploy.py plan --word-timestamps              540, all with the turn detector (3 GPUs)
+    python deploy.py plan --no-turn-detector             1080
+    python deploy.py plan --instance-type ml.p5.48xlarge                   8 H100: 300, all
+    python deploy.py plan --instance-type ml.p6-b300.48xlarge              8 B300: 1200, all
+    python deploy.py plan --instance-type ml.p5.48xlarge --word-timestamps
+                                                         300, 270 with the turn detector (3 GPUs)
+    python deploy.py plan --instance-type ml.p5.4xlarge                    1 H100: 75, no turn detector
 
 The model package ARN comes from your AWS Marketplace subscription and names a version in one
 region. The role is one SageMaker can assume, with the AmazonSageMakerFullAccess policy.
@@ -47,6 +49,8 @@ from __future__ import annotations
 
 import argparse
 import time
+
+from botocore.exceptions import ClientError, WaiterError
 
 import boto3
 
@@ -92,6 +96,8 @@ class Endpoint:
     def create(
         self, model_package: str, role: str, instance_type: str, settings: dict, reservation: str | None = None
     ) -> None:
+        if self._exists():  # before anything is made for it
+            raise SystemExit(f"{self.name} exists: change it with configure or update, or give another --name")
         settings = placed(instance_type, settings)
         show(instance_type, settings)
         capacity = None
@@ -247,11 +253,26 @@ class Endpoint:
             config = policies["ScalingPolicies"][0]["TargetTrackingScalingPolicyConfiguration"]
             self.scale(target["MinCapacity"], target["MaxCapacity"], config.get("DisableScaleIn", False))
 
+    def _exists(self) -> bool:
+        try:
+            self._sagemaker.describe_endpoint(EndpointName=self.name)
+        except ClientError as error:
+            if "Could not find endpoint" in str(error):
+                return False
+            raise
+        return True
+
     def _wait(self, how_long: str) -> None:
         print(f"waiting for {self.name}, {how_long}")
-        self._sagemaker.get_waiter("endpoint_in_service").wait(
-            EndpointName=self.name, WaiterConfig={"Delay": 30, "MaxAttempts": 120}
-        )
+        try:
+            self._sagemaker.get_waiter("endpoint_in_service").wait(
+                EndpointName=self.name, WaiterConfig={"Delay": 30, "MaxAttempts": 120}
+            )
+        except WaiterError:  # AWS's own reason, such as no free machine of that type, when it gives one
+            reason = self._sagemaker.describe_endpoint(EndpointName=self.name).get("FailureReason")
+            if not reason:
+                raise
+            raise SystemExit(f"{self.name} did not start: {reason}") from None
         print(f"{self.name} is in service")
 
 
@@ -276,9 +297,12 @@ def turn_detector_serves(gpu: str, turn: int, settings: dict, per_turn_gpu: int 
 
 
 def placed(instance_type: str, settings: dict, per_gpu: int = 0, per_turn_gpu: int = 0) -> dict:
-    """The settings, with the turn detector's GPUs when it is on without a number: the fewest that serve
-    every stream the model's GPUs take, but never more than run the model. Past what they serve, a
-    stream ends its turns with rt-asr's own model, on the CPU."""
+    """The settings, with the turn detector on when they leave it out on an instance type with room for
+    it, and its GPUs when it is on without a number: the fewest that serve every stream the model's
+    GPUs take, but never more than run the model. Past what they serve, a stream ends its turns with
+    rt-asr's own model, on the CPU."""
+    if "AIO_ATD" not in settings and GPUS.get(instance_type, ("", 1))[1] > 1:
+        settings = {**settings, "AIO_ATD": "on"}
     if settings.get("AIO_ATD") not in ON or "AIO_ATD_GPUS" in settings or instance_type not in GPUS:
         return settings  # gpu_plan() names the instance types it knows
     gpu, count = GPUS[instance_type]
@@ -316,7 +340,9 @@ def positive(value: str) -> int:
 
 def settings(args: argparse.Namespace) -> dict:
     chosen = {}
-    if args.turn_detector is not None:
+    if args.no_turn_detector:
+        chosen["AIO_ATD"] = "off"
+    elif args.turn_detector is not None:
         chosen["AIO_ATD"] = "on"
         if args.turn_detector:  # 0: as many as placed() gives, once the instance type is known
             chosen["AIO_ATD_GPUS"] = str(args.turn_detector)
@@ -338,8 +364,9 @@ def arguments() -> argparse.Namespace:
     version.add_argument("--model-package", required=True)
     version.add_argument("--role", required=True)
     chosen = argparse.ArgumentParser(add_help=False)
+    turn = chosen.add_mutually_exclusive_group()
     # Without a number, as many GPUs as serve every stream: placed().
-    chosen.add_argument(
+    turn.add_argument(
         "--turn-detector",
         nargs="?",
         const=0,
@@ -347,7 +374,12 @@ def arguments() -> argparse.Namespace:
         choices=(1, 2, 3, 4),
         metavar="GPUS",
         help="the turn detector, on GPUs of its own: as many as serve every stream but never more than run the model, "
-        "or GPUS (1 to 4)",
+        "or GPUS (1 to 4); on by default on an 8-GPU instance type",
+    )
+    turn.add_argument(
+        "--no-turn-detector",
+        action="store_true",
+        help="no turn detector on an 8-GPU instance type: the model gets its GPUs, and turns end on the CPU",
     )
     chosen.add_argument(
         "--word-timestamps",

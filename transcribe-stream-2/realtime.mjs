@@ -20,8 +20,17 @@ import { decode, encode } from "@msgpack/msgpack";
 // new stream at the first pause after RENEW_AFTER_MS, or at RENEW_BY_MS whatever is being said.
 const RENEW_AFTER_MS = 25 * 60 * 1000;
 const RENEW_BY_MS = 28 * 60 * 1000;
+// A stream also ends, at once and with no message, when the credentials that signed it expire: a call
+// goes on on a new stream at the first pause once they have less than SIGNED_AFTER_MS left, or at
+// SIGNED_BY_MS whatever is being said. The SDK takes new ones 5 minutes before they expire.
+const SIGNED_AFTER_MS = 4 * 60 * 1000;
+const SIGNED_BY_MS = 60 * 1000;
 // A stream an instance refuses (at its limit of streams, or stopping) is tried again after these.
 const RETRY_AFTER_MS = [1000, 2000, 4000, 8000, 16000];
+// After a lost stream, the audio since the last committed turn is sent again, at most this much: the
+// longest turn (`limits.max_turn_ms`, 60 s) and the time its commit can take. Older audio, such as a
+// long silence, is in no turn still open.
+const REPLAY_MS = 90 * 1000;
 const CHUNK_MS = 100;
 
 /** What goes to the endpoint: an async iterable that messages can be added to. */
@@ -55,17 +64,28 @@ class Stream {
   texts = [];
   ready; // settles at session_started, or with the stream's failure before it
   done; // settles after session_done, or with the stream's failure
+  signedUntil = Infinity; // when the credentials it is signed with expire
+  fatal = null; // an error that any stream would get again, such as a config the endpoint refuses
   #queued = [];
   #started = false;
   #finishing = false;
+  #unsettled = []; // the audio since the last committed turn, each part with where it ends, in ms
+  #at = 0;
+  #msPerByte;
 
-  constructor(client, endpoint, config, onMessage) {
+  constructor(signer, endpoint, config, onMessage) {
     let started, failed;
     this.ready = new Promise((resolve, reject) => ((started = resolve), (failed = reject)));
     this.ready.catch(() => {});
+    this.#msPerByte = 1000 / (2 * config.audio.sample_rate);
     this.outbox.send(config);
     const command = new InvokeEndpointWithBidirectionalStreamCommand({ EndpointName: endpoint, Body: this.outbox });
-    this.done = client.send(command).then(async (answer) => {
+    this.done = signer.then(async (client) => {
+      this.signedUntil = (await client.config.credentials()).expiration?.getTime() ?? Infinity;
+      const answer = await client.send(command).catch((error) => {
+        client.destroy();
+        throw error;
+      });
       let over = false;
       try {
         for await (const event of answer.Body) {
@@ -74,8 +94,11 @@ class Stream {
           if (message.type === "session_started") {
             this.#start();
             started();
-          } else if (message.type === "committed" && message.text) {
-            this.texts.push(message.text);
+          } else if (message.type === "committed") {
+            if (message.text) this.texts.push(message.text);
+            this.#settle(message.audio_end_ms);
+          } else if (message.type === "error" && message.code === 400 && !message.recoverable) {
+            this.fatal = message;
           } else if (message.type === "session_done") {
             over = true;
             this.outbox.close(); // not before: closing the input ends the whole stream
@@ -84,6 +107,8 @@ class Stream {
         }
       } catch (error) {
         if (!over) throw error; // after session_done, SageMaker reports the model's close as an error
+      } finally {
+        client.destroy();
       }
       if (!over) throw new Error("the stream ended before session_done");
     });
@@ -94,6 +119,9 @@ class Stream {
   }
 
   audio(pcm) {
+    this.#at += pcm.length * this.#msPerByte;
+    this.#unsettled.push({ pcm, end: this.#at });
+    while (this.#at - this.#unsettled[0].end > REPLAY_MS) this.#unsettled.shift();
     if (this.#started) this.outbox.send({ type: "audio", data: pcm });
     else this.#queued.push(pcm);
   }
@@ -103,9 +131,19 @@ class Stream {
     else this.#finishing = true;
   }
 
-  /** The audio a stream that failed before it started never sent. */
-  takeQueued() {
-    return this.#queued.splice(0);
+  /** Forgets the audio up to endMs, which a committed turn has, cutting the part it ends in. */
+  #settle(endMs) {
+    this.#unsettled = this.#unsettled.filter((part) => part.end > endMs);
+    const first = this.#unsettled[0];
+    const start = first ? first.end - first.pcm.length * this.#msPerByte : endMs;
+    if (start < endMs) first.pcm = first.pcm.subarray(Math.round((endMs - start) / this.#msPerByte / 2) * 2);
+  }
+
+  /** The audio since the last committed turn, for the next stream: what this one heard of the open
+   * turn is lost with it. */
+  takeUnsettled() {
+    this.#queued.length = 0;
+    return this.#unsettled.splice(0).map((part) => part.pcm);
   }
 
   #start() {
@@ -128,6 +166,7 @@ class Call {
   #connecting = Promise.resolve();
   #openedAt = 0;
   #speaking = false; // on the current stream, since speech_start and until the turn is committed
+  #renewedFrom = 0; // when the credentials of the stream last renewed from expire
   #failed = null; // why connecting again failed
 
   constructor(endpoint, sampleRate) {
@@ -148,7 +187,12 @@ class Call {
     if (this.#failed) throw this.#failed;
     if (!this.#current) return void this.#pending.push(pcm);
     const age = Date.now() - this.#openedAt;
-    if (age > RENEW_BY_MS || (age > RENEW_AFTER_MS && !this.#speaking)) this.#renew();
+    // A stream signed with the credentials the last renewal left (no new ones came) is not renewed for
+    // them again: it ends when they expire, and the call connects again.
+    const until = this.#current.signedUntil;
+    const left = until === this.#renewedFrom ? Infinity : until - Date.now();
+    if (age > RENEW_BY_MS || left < SIGNED_BY_MS) this.#renew();
+    else if ((age > RENEW_AFTER_MS || left < SIGNED_AFTER_MS) && !this.#speaking) this.#renew();
     this.#current.audio(pcm);
   }
 
@@ -178,6 +222,7 @@ class Call {
       try {
         await stream.ready;
       } catch (error) {
+        if (stream.fatal) throw new Error(`the endpoint refused the session: ${stream.fatal.message}`);
         console.error(`stream refused: ${error.message}`);
         continue;
       }
@@ -188,8 +233,19 @@ class Call {
     throw new Error("no instance took the stream");
   }
 
+  /** A client of its own for each stream, signing with credentials resolved for it: the SDK refreshes
+   * them in the background and hands out the old ones meanwhile, so near their end new ones are asked
+   * for, and the stream knows which it is signed with. */
+  async #signer() {
+    let credentials = await this.#client.config.credentials();
+    if (credentials.expiration && credentials.expiration.getTime() - Date.now() < SIGNED_AFTER_MS + 60_000) {
+      credentials = await this.#client.config.credentials({ forceRefresh: true });
+    }
+    return new SageMakerRuntimeHTTP2Client({ credentials });
+  }
+
   #open() {
-    const stream = new Stream(this.#client, this.endpoint, this.config, (message) => this.#heard(stream, message));
+    const stream = new Stream(this.#signer(), this.endpoint, this.config, (message) => this.#heard(stream, message));
     stream.done.catch((error) => this.#lost(stream, error));
     return stream;
   }
@@ -201,17 +257,20 @@ class Call {
     this.#speaking = false;
   }
 
-  /** Moves the call to a new stream at a pause; the old one finishes the audio it has. */
+  /** Moves the call to a new stream at a pause; the old one finishes the audio it has. A renewal while
+   * the credentials have little time left remembers them, so that a stream signed with the same ones is
+   * not renewed for them. */
   #renew() {
     const old = this.#current;
+    if (old.signedUntil - Date.now() < SIGNED_AFTER_MS) this.#renewedFrom = old.signedUntil;
     this.#use(this.#open());
     old.finish();
   }
 
   #lost(stream, error) {
     if (stream !== this.#current) return;
-    console.error(`stream lost: ${error.message}; connecting again`);
-    this.#pending.unshift(...stream.takeQueued());
+    console.error(`stream lost: ${error.message}; connecting again, from the last committed turn`);
+    this.#pending.unshift(...stream.takeUnsettled());
     this.#current = null;
     this.#connecting = this.#connect();
     this.#connecting.catch((error) => (this.#failed = error));

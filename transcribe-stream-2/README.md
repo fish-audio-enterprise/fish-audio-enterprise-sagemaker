@@ -9,7 +9,7 @@ network: audio and text stay in your account.
 | `deploy.py` | Plans, creates, configures, scales, updates and deletes the endpoint |
 | `realtime.mjs` | A sample client: transcribes a recording at the speed it was spoken |
 | `transcribe_stream_2_on_sagemaker.ipynb` | In Python: deploys, transcribes `sample.wav` on one stream and deletes, without the new streams and reconnects of `realtime.mjs` |
-| `sample.wav`, `sample-output.json` | A recording, and the messages the endpoint answers it with (word timestamps on) |
+| `sample.wav`, `sample-output.json` | A recording, and the messages the endpoint answers it with (word timestamps on, drafts off) |
 
 An AI coding assistant can start from [`AGENTS.md`](../AGENTS.md).
 
@@ -42,7 +42,10 @@ start (`ModelDataDownloadTimeoutInSeconds` 1800, `ContainerStartupHealthCheckTim
 To run on instances you reserved with a SageMaker training plan for endpoints, for one of the four
 instance types, add `--reservation <plan ARN>` and `--instance-type <the plan's instance type>` to
 `create`, once the plan is active: the endpoint then runs on the plan's instances and no others, and
-`update` and `configure` keep the plan. Keep `scale --max` within the instances the plan holds. AWS
+`update` and `configure` keep the plan. Keep `scale --max` within the instances the plan holds, and
+reserve twice the instances you run if you will `update` or `configure`: they start the new version's
+instances before the old ones stop, and with no instance free in the plan they fail and leave the
+endpoint on the version it was on. AWS
 starts stopping the plan's instances 30 minutes before each of its reserved blocks ends, and the
 endpoint stops serving.
 
@@ -66,23 +69,25 @@ GPUs and the streams the instance takes at once.
 
 | Setting | What | Default |
 | --- | --- | --- |
-| `--turn-detector [GPUS]` | The turn detector model, on GPUs of its own: as many as serve every stream but never more than run the model, or the number given (1 to 4). Turns end sooner, with `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) | off |
+| `--turn-detector [GPUS]` | The turn detector model, on GPUs of its own: as many as serve every stream but never more than run the model, or the number given (1 to 4). Turns end sooner, with `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) | on, on an 8-GPU instance type |
+| `--no-turn-detector` | No turn detector: the model on every GPU, so an instance takes about twice the streams, and turns end on the CPU about a second later, with none of the above | — |
 | `--word-timestamps` | Each word's start and end, and `results.primary_speaker`, on a GPU of its own; a client asks for timestamps with `"results": {"ignore_timestamps": false}` in its `config` | off |
 | `--sessions-per-gpu <n>` | Streams each GPU that runs the model takes at once | H200 135, H100 75, B300 300 |
 | `--turn-detector-sessions <n>` | Streams each of the turn detector's GPUs serves at once: what its memory holds, so a higher number serves no more and `plan` counts streams it does not serve | H200 200, H100 90, B300 400 |
 
-The turn detector and word timestamps need an 8-GPU instance type. The remaining GPUs run the model,
+The turn detector and word timestamps need an 8-GPU instance type: `ml.p5.4xlarge` has neither, and
+suits trying the model out. The remaining GPUs run the model,
 and an instance takes what they take together; `scale` adds an instance when the streams on each pass
 three quarters of it. At the defaults, an instance takes:
 
-| Instance type | Nothing on | `--turn-detector` | `--turn-detector --word-timestamps` |
+| Instance type | Default | `--word-timestamps` | `--no-turn-detector` |
 | --- | --- | --- | --- |
-| `ml.p5en.48xlarge`, 8 H200 (the default) | 1080 | 540, the turn detector on 4 GPUs | 540, the turn detector on 3 |
-| `ml.p5.48xlarge`, 8 H100 | 600 | 300, on 4 | 300, on 3: 270 with the turn detector |
-| `ml.p6-b300.48xlarge`, 8 B300 | 2400 | 1200, on 4 | 1200, on 3 |
-| `ml.p5.4xlarge`, 1 H100 | 75 | needs 8 GPUs | needs 8 GPUs |
+| `ml.p5en.48xlarge`, 8 H200 (the default) | 540, the turn detector on 4 GPUs | 540, the turn detector on 3 | 1080 |
+| `ml.p5.48xlarge`, 8 H100 | 300, on 4 | 300, on 3: 270 with the turn detector | 600 |
+| `ml.p6-b300.48xlarge`, 8 B300 | 1200, on 4 | 1200, on 3 | 2400 |
+| `ml.p5.4xlarge`, 1 H100 | 75, no turn detector | needs 8 GPUs | 75 |
 
-`--turn-detector` gives the turn detector as many GPUs as serve every stream the model's GPUs take,
+The turn detector gets as many GPUs as serve every stream the model's GPUs take,
 but never more than run the model: the model's GPUs come first. A number gives it that many. A stream
 that starts while they serve all they can has no turn detector for its whole session: its turns end,
 on the CPU, about a second later, with no `eager_end_of_turn`, and every turn is the caller's, a
@@ -138,13 +143,21 @@ goes to `runtime.sagemaker.<region>.amazonaws.com` on port 8443, not 443: let it
 firewalls and proxies.
 
 Text is written by default, numbers and symbols as written ("$25"); `"results": {"text_format":
-"spoken"}` in the `config` gives it as spoken.
+"spoken"}` in the `config` gives it as spoken. Drafts come by default: the text of a turn while it is
+spoken, and each turn committed sooner.
 
 Copy the client into your application: it also
 
 - continues a long call on a new stream, at the first pause after 25 minutes or at 28 minutes
   whatever is being said (the model ends a session at 29 minutes, and SageMaker a stream at 30);
-- connects again when an instance stops or is at its limit of streams.
+- does the same before the credentials it signed the stream with expire, at the first pause once they
+  have less than 4 minutes left or at 1 minute: AWS ends a stream at once, with no message, when the
+  credentials that signed it expire, and temporary ones (a role, SSO, `aws login`) last from 15
+  minutes to a few hours;
+- connects again when an instance stops or is at its limit of streams, or a stream is lost, and then
+  sends the audio since the last committed turn again, its last 90 seconds at most;
+- stops when the endpoint refuses its `config` (an `error` with `code` 400): another stream would be
+  refused too.
 
 Either way the new stream is a new session: times (`*_ms`), turn and speaker numbers start over, and
 what you sent with `context_add` and `configure`, and the current `agent_speaking`, must be sent again.
@@ -167,7 +180,8 @@ raise `scale --min` first, switch once `aws sagemaker describe-endpoint --endpoi
 shows `InService` with the added instances, then run `scale` again with the `--min` you want.
 
 `python deploy.py delete` deletes the endpoint, which is what costs money. Its versions, each a model
-and an endpoint configuration, are free and stay.
+and an endpoint configuration, are free and stay. Calls in progress are not cut: they go on until they
+end, and are billed, so stop your clients first.
 
 ## Data and security
 
@@ -183,14 +197,16 @@ and an endpoint configuration, are free and stay.
 | What you see | Why | What to do |
 | --- | --- | --- |
 | `create` stops at once with `ResourceLimitExceeded` | No endpoint quota, or not enough, for the instance type in that region | Ask for `<instance type> for endpoint usage` in Service Quotas: twice your `scale --max` |
-| `create` stops with `WaiterError` after about 30 minutes, and `aws sagemaker describe-endpoint --endpoint-name <endpoint name>` shows `InsufficientInstanceCapacity` in `FailureReason` | AWS had no free machine of that type | `python deploy.py delete`, and once `aws sagemaker wait endpoint-deleted --endpoint-name <endpoint name>` returns, try again later, another instance type, or another region with its own model package ARN |
-| `create` stops with `WaiterError`, and `FailureReason` names something else | The container did not start | Read its log in CloudWatch, `/aws/sagemaker/Endpoints/<endpoint name>`. An endpoint made without `deploy.py` needs the GPU driver and the two timeouts that [Deploy](#deploy) names |
-| Opening a stream fails before any message arrives | The instance it reached is at its limit of streams, or stopping | Try again, as the client does; if it goes on, raise `--max` with `scale`, and the quota with it |
+| `create` stops after about 30 minutes with `did not start: ... InsufficientInstanceCapacity ...` | AWS had no free machine of that type | `python deploy.py delete`, and once `aws sagemaker wait endpoint-deleted --endpoint-name <endpoint name>` returns, try again later, another instance type, or another region with its own model package ARN |
+| `create` stops with `did not start` and another reason | The container did not start | Read its log in CloudWatch, `/aws/sagemaker/Endpoints/<endpoint name>`. An endpoint made without `deploy.py` needs the GPU driver and the two timeouts that [Deploy](#deploy) names |
+| Opening a stream fails before any message arrives, with `ModelError` 424 `Failed to establish WebSocket connection` | The instance it reached is at its limit of streams, or stopping | Try again, as the client does; if it goes on, raise `--max` with `scale`, and the quota with it |
 | An `error` with `error_type` `invalid_config` says `results.primary_speaker is not supported by this model` | Word timestamps are off: a `config` with `results.primary_speaker`, of any value, is refused | Deploy with `--word-timestamps`, or leave the field out |
 | An `error` with `error_type` `invalid_config` says `results.diarization_mode is not supported by this model` | This endpoint does not take the field, of any value | Leave it out |
 | Some turns come with an `error` of `error_type` `engine_error`, then a `committed` with `degraded: true` | The turn's final pass failed: under load, most often because the GPUs take more streams than they hold | Read the instance's log in CloudWatch; if it comes with your busiest hours, lower `--sessions-per-gpu` with `configure`, with your other settings |
 | A stream closes after 30 seconds | No message for 30 seconds | Send `keepalive` while no audio is sent |
-| A session ends at 29 minutes | The model's limit for a session (`max_session_ms` in `session_started`); SageMaker ends a stream at 30 | Continue on a new stream before then, as the client does |
+| A stream closes during a call with no message | The credentials that signed it expired | Move to a new stream before they expire, as the client does, or open streams with credentials that last longer than your calls |
+| `update` or `configure` prints `did not start, still on ...: The provided capacity reservation is in invalid status or has insufficient capacity` | The training plan has no instance free for the new version's | Reserve twice the instances you run, or `delete` and `create` again |
+| At 29 minutes, an `error` with `error_type` `max_duration_exceeded`, then the stream ends with `ModelStreamError` | The model's limit for a session (`max_session_ms` in `session_started`; SageMaker ends a stream at 30): the turn being spoken is committed as it is, and audio sent after is not read | Continue on a new stream before then, at a pause, as the client does |
 
 ## Billing
 
