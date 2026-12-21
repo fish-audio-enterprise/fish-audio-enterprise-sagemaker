@@ -39,15 +39,21 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
   notebook does, and add the new streams and reconnects of `realtime.mjs`: the notebook has neither.
 - Send `keepalive` while no audio is sent: a stream that carries no message for 30 seconds is closed.
   The model ends a session at 29 minutes, and SageMaker a stream at 30: continue on a new stream
-  before then, as `realtime.mjs` does. That new stream, like one after a reconnect, is a new session:
+  before then, as `realtime.mjs` does. AWS also ends a stream at once, with no message, when the
+  credentials that signed it expire: temporary ones (a role, SSO, `aws login`) last from 15 minutes
+  to a few hours, so move to a new stream at a pause before they do, as `realtime.mjs` does, and
+  after a lost stream send the audio since the last committed turn again (its last 90 seconds at
+  most: a turn lasts 60 at most). That new stream, like one after a reconnect, is a new session:
   times, turn and speaker numbers start over, and what was sent with `context_add` and `configure`,
   and the current `agent_speaking`, must be sent again.
+- Drafts come by default: a client needs no setting for them.
 - `eager_end_of_turn`, `user_backchannel` and non-user turns (`user_turn: false`) need the turn
-  detector (`--turn-detector`); word timestamps and `results.primary_speaker` need
-  `--word-timestamps`. Both need an 8-GPU instance type. Without word timestamps, a `config` with
+  detector, on by default on an 8-GPU instance type (`--no-turn-detector` leaves it off, for about
+  twice the streams an instance); word timestamps and `results.primary_speaker` need
+  `--word-timestamps`. Both need an 8-GPU instance type: `ml.p5.4xlarge` has neither. Without word timestamps, a `config` with
   `results.primary_speaker`, of any value, is refused; a `config` with `results.diarization_mode` is
   refused on every endpoint.
-- `--turn-detector` without a number gives the turn detector as many GPUs as serve every stream, but
+- By default, or with `--turn-detector` without a number, the turn detector gets as many GPUs as serve every stream, but
   never more than run the model: at the default streams per GPU half of an 8-GPU instance type, 3
   with word timestamps, where on `ml.p5.48xlarge` some streams then go without it (`plan` says how
   many).
@@ -72,9 +78,12 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
   one to keep.
 - A SageMaker training plan the person bought, of an instance type `deploy.py` takes, goes on the
   endpoint only at `create`: `--reservation <plan ARN> --instance-type <the plan's>`, once the plan
-  is active. `update` and `configure` keep it.
-- A stream that fails to open before any message arrives reached an instance at its limit of
-  streams, or one that is stopping: try again, and if it goes on, raise `--max` with
+  is active. `update` and `configure` keep it, and start the new version's instances before the old
+  ones stop: with no instance free in the plan they fail and the endpoint stays on its version.
+- `deploy.py delete` does not cut calls in progress: they go on until they end, and are billed. Stop
+  the person's clients first.
+- A stream that fails to open before any message arrives (`ModelError` 424 `Failed to establish
+  WebSocket connection`) reached an instance at its limit of streams, or one that is stopping: try again, and if it goes on, raise `--max` with
   `deploy.py scale`, and the quota with it.
 
 When something fails, the README's Troubleshooting table says what to do.
