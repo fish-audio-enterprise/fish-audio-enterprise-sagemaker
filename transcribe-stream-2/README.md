@@ -266,6 +266,7 @@ every message and option. On this endpoint:
 | Access | IAM: `sagemaker:InvokeEndpoint` on the endpoint's ARN. No API key, no model header |
 | Audio | 16-bit PCM in one channel, at 8000 to 48000 Hz (the reference lists the rates). Decode phone audio in μ-law or A-law to 16-bit PCM, and send it at 8000 Hz |
 | Messages | MessagePack-encoded: a `config`, then `audio` once the session has started, then `audio_done` |
+| Languages | The model detects the language itself. When you know a call's language, give it in the `config` as `"language_hints": ["<code>"]`, a code from the [WebSocket reference](https://docs.fish.audio/api-reference/endpoint/websocket/asr-realtime#language-hints). Urdu needs it: without it, Urdu is written in Hindi's Devanagari script |
 | Idle | A stream with no message for 30 seconds is closed: send `keepalive` while no audio is sent |
 | Length | A session ends at 29 minutes and a stream at 30. A stream also ends at once, with no message, when the credentials that signed it expire |
 
