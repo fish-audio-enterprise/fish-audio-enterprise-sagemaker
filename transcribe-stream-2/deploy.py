@@ -51,10 +51,11 @@ each of its reserved blocks ends, and the endpoint stops serving.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import time
 
-from botocore.exceptions import ClientError, WaiterError
+from botocore.exceptions import ClientError, NoRegionError, WaiterError
 
 import boto3
 
@@ -448,7 +449,12 @@ def settings(args: argparse.Namespace) -> dict:
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--name", default="transcribe-stream-2", help="the endpoint (default transcribe-stream-2)")
-    parser.add_argument("--region", help="default: the one your AWS configuration names")
+    # boto3 reads AWS_DEFAULT_REGION but not AWS_REGION, which the AWS CLI and realtime.mjs read first.
+    parser.add_argument(
+        "--region",
+        default=os.environ.get("AWS_REGION") or None,
+        help="default: AWS_REGION, else the one your AWS configuration names",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     version = argparse.ArgumentParser(add_help=False)
     version.add_argument("--model-package", required=True)
@@ -516,7 +522,12 @@ def main() -> None:
     if args.command == "plan":  # before any AWS client: it needs no account or region
         show(args.instance_type, placed(args.instance_type, settings(args)))
         return
-    endpoint = Endpoint(args.name, args.region)
+    try:
+        endpoint = Endpoint(args.name, args.region)
+    except NoRegionError:
+        raise SystemExit(
+            "No AWS region: give --region, or set AWS_REGION or a region in your AWS configuration"
+        ) from None
     if args.command == "create":
         endpoint.create(args.model_package, args.role, args.instance_type, settings(args), args.reservation)
     elif args.command == "update":
