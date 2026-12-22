@@ -3,7 +3,7 @@
 
     python deploy.py plan [--instance-type <type>] [settings]    what an instance takes; deploys nothing
     python deploy.py create --model-package <arn> --role <arn> [--instance-type <type>] [--reservation <arn>] [settings]
-    python deploy.py scale --min 1 --max 4 [--never-scale-in]    instances
+    python deploy.py scale --min 1 --max 4 [--add-at <streams>] [--never-scale-in]    instances
     python deploy.py update --model-package <arn> --role <arn>    another version, same settings
     python deploy.py configure [settings]                         the same version, other settings
     python deploy.py back                                         to the version before
@@ -20,8 +20,9 @@ it. --word-timestamps takes one more GPU, on an 8-GPU instance type. Every other
 and an instance takes what they take together. What a GPU takes by default (--sessions-per-gpu) is one
 figure for every use, under the lowest case measured: what a GPU carries depends on the turn detector,
 drafts and how much of the time speakers talk (fewer when they talk more). Load-test traffic like your
-clients' to find the limit for your use (README, Capacity) and set --sessions-per-gpu from it. The turn
-detector's (--turn-detector-sessions) is what its GPU's memory holds: a higher number serves no more.
+clients' to find what an instance serves well for your use (README, Capacity), and add instances
+before it with scale --add-at, or set --sessions-per-gpu from it. The turn detector's
+(--turn-detector-sessions) is what its GPU's memory holds: a higher number serves no more.
 configure takes the whole set, as create does: a setting left out goes back to its default. A model
 package from an AWS Marketplace subscription takes no settings for now: it runs the defaults
 (transcribe-stream-2-20261222c and later), so plan instances on them.
@@ -74,8 +75,8 @@ GPUS = {
 }
 STREAMS_PER_GPU = {"H200": 135, "H100": 75, "B300": 300}
 TURN_DETECTOR_STREAMS = {"H200": 200, "H100": 90, "B300": 400}
-# Another instance is added when the streams on each pass this share of what one takes; it is
-# ready about 10 minutes later.
+# Another instance is added when the streams on each pass this share of what one takes, unless scale
+# --add-at gives a number; it is ready about 10 minutes later.
 SCALE_AT = 0.75
 # What the image takes for a switch that is on (its aio_switch).
 ON = {"on", "1", "true", "yes"}
@@ -90,6 +91,8 @@ IMAGE_DEFAULTS = "deploy-py-image-defaults"
 # The first version whose image applies the default settings itself, as a model of an AWS Marketplace
 # subscription, which takes none, needs.
 FIRST_IMAGE_DEFAULTS = "20261222c"
+# On the endpoint: the streams scale --add-at gave, which update, configure and back keep.
+ADD_AT = "deploy-py-add-at"
 
 
 class Endpoint:
@@ -116,12 +119,14 @@ class Endpoint:
         self._sagemaker.create_endpoint(EndpointName=self.name, EndpointConfigName=version)
         self._wait("about 15 minutes")
 
-    def scale(self, at_least: int, at_most: int, never_in: bool) -> None:
-        """Adds instances as the streams grow, and removes them as they shrink unless never_in: an
-        instance that goes away ends the calls on it, which the sample client then reconnects."""
-        running = self._running()
-        per_gpu = int(self._tags(running).get(PER_GPU, 0))  # none on a version deploy.py did not make
-        streams = gpu_plan(running["ProductionVariants"][0]["InstanceType"], self._settings(), per_gpu)[-1]
+    def scale(self, at_least: int, at_most: int, never_in: bool, add_at: float | None = None) -> None:
+        """Adds instances once the streams on each pass add_at, SCALE_AT of what one takes by default, and
+        removes them as they shrink unless never_in: an instance that goes away ends the calls on it, which
+        the sample client then reconnects."""
+        streams = self._streams()
+        if add_at is not None and add_at >= streams:
+            raise SystemExit(f"--add-at {add_at:g}: give fewer than the {streams} streams an instance takes")
+        given, add_at = add_at, streams * SCALE_AT if add_at is None else add_at
         target = {
             "ServiceNamespace": "sagemaker",
             "ResourceId": self._resource,
@@ -133,7 +138,7 @@ class Endpoint:
             PolicyName=f"{self.name}-streams",
             PolicyType="TargetTrackingScaling",
             TargetTrackingScalingPolicyConfiguration={
-                "TargetValue": streams * SCALE_AT,
+                "TargetValue": add_at,
                 "PredefinedMetricSpecification": {
                     "PredefinedMetricType": "SageMakerVariantConcurrentRequestsPerModelHighResolution"
                 },
@@ -142,6 +147,13 @@ class Endpoint:
                 "DisableScaleIn": never_in,
             },
         )
+        endpoint = self._sagemaker.describe_endpoint(EndpointName=self.name)["EndpointArn"]
+        if given is None:
+            self._sagemaker.delete_tags(ResourceArn=endpoint, TagKeys=[ADD_AT])
+        else:
+            self._sagemaker.add_tags(ResourceArn=endpoint, Tags=[{"Key": ADD_AT, "Value": str(int(given))}])
+        removed = "kept when they shrink" if never_in else "removed as they shrink"
+        print(f"{self.name}: {at_least} to {at_most} instances, added past {add_at:g} streams on each, {removed}")
 
     def update(self, model_package: str, role: str) -> None:
         running = self._running()
@@ -242,6 +254,12 @@ class Endpoint:
         endpoint = self._sagemaker.describe_endpoint(EndpointName=self.name)
         return self._sagemaker.describe_endpoint_config(EndpointConfigName=endpoint["EndpointConfigName"])
 
+    def _streams(self) -> int:
+        """What an instance of the running version takes at once."""
+        running = self._running()
+        per_gpu = int(self._tags(running).get(PER_GPU, 0))  # none on a version deploy.py did not make
+        return gpu_plan(running["ProductionVariants"][0]["InstanceType"], self._settings(), per_gpu)[-1]
+
     def _tags(self, config: dict) -> dict:
         tags = self._sagemaker.list_tags(ResourceArn=config["EndpointConfigArn"])["Tags"]
         return {tag["Key"]: tag["Value"] for tag in tags}
@@ -283,16 +301,28 @@ class Endpoint:
             )
         self._rescale()
 
-    def _rescale(self) -> None:
-        """Points the scaling policy, if there is one, at what an instance of this version takes."""
-        targets = self._scaling.describe_scalable_targets(ServiceNamespace="sagemaker", ResourceIds=[self._resource])
+    def _policy(self) -> dict | None:
         policies = self._scaling.describe_scaling_policies(
             ServiceNamespace="sagemaker", ResourceId=self._resource, PolicyNames=[f"{self.name}-streams"]
-        )
-        if targets["ScalableTargets"] and policies["ScalingPolicies"]:
+        )["ScalingPolicies"]
+        return policies[0]["TargetTrackingScalingPolicyConfiguration"] if policies else None
+
+    def _rescale(self) -> None:
+        """Points the scaling policy, if there is one, at what an instance of this version takes, keeping
+        what scale --add-at gave while an instance takes more."""
+        targets = self._scaling.describe_scalable_targets(ServiceNamespace="sagemaker", ResourceIds=[self._resource])
+        policy = self._policy()
+        if targets["ScalableTargets"] and policy is not None:
             target = targets["ScalableTargets"][0]
-            config = policies["ScalingPolicies"][0]["TargetTrackingScalingPolicyConfiguration"]
-            self.scale(target["MinCapacity"], target["MaxCapacity"], config.get("DisableScaleIn", False))
+            endpoint = self._sagemaker.describe_endpoint(EndpointName=self.name)["EndpointArn"]
+            tags = {tag["Key"]: tag["Value"] for tag in self._sagemaker.list_tags(ResourceArn=endpoint)["Tags"]}
+            add_at = int(tags[ADD_AT]) if ADD_AT in tags else None
+            if add_at != policy["TargetValue"]:  # no tag, or one an older deploy.py's scale left behind
+                add_at = None
+            elif add_at >= self._streams():
+                print(f"--add-at {add_at:g} is not below what an instance of this version takes: back to the default")
+                add_at = None
+            self.scale(target["MinCapacity"], target["MaxCapacity"], policy.get("DisableScaleIn", False), add_at)
 
     def _exists(self) -> bool:
         try:
@@ -469,6 +499,12 @@ def arguments() -> argparse.Namespace:
     scale = commands.add_parser("scale")
     scale.add_argument("--min", type=int, required=True)
     scale.add_argument("--max", type=int, required=True)
+    scale.add_argument(
+        "--add-at",
+        type=positive,
+        metavar="STREAMS",
+        help="the streams on each instance past which instances are added (default: three quarters of what one takes)",
+    )
     scale.add_argument("--never-scale-in", action="store_true")
     commands.add_parser("back")
     commands.add_parser("delete")
@@ -488,7 +524,7 @@ def main() -> None:
     elif args.command == "configure":
         endpoint.configure(settings(args))
     elif args.command == "scale":
-        endpoint.scale(args.min, args.max, args.never_scale_in)
+        endpoint.scale(args.min, args.max, args.never_scale_in, args.add_at)
     elif args.command == "back":
         endpoint.back()
     else:
