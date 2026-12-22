@@ -374,6 +374,15 @@ python deploy.py create --model-package <model package ARN> --role <role ARN> \
 - Reserve twice the instances you run if you will update or change settings: they start the new
   version's instances first, and with no instance free in the plan they fail and leave the endpoint
   on the version it was on.
+- An endpoint you delete holds the plan's instances for about 10 more minutes. To see whether the
+  plan is active and how many of its instances are free, run, with the end of the plan ARN (after
+  `training-plan/`) as `<plan name>`:
+
+  ```bash
+  aws sagemaker describe-training-plan --training-plan-name <plan name> --region <region> \
+    --query '[Status, AvailableInstanceCount]' --output text
+  ```
+
 - AWS starts stopping the plan's instances 30 minutes before each reserved block ends, and the
   endpoint stops serving.
 
@@ -451,12 +460,13 @@ python deploy.py configure --sessions-per-gpu 125
 Start with the instance's log in CloudWatch, in the log group
 `/aws/sagemaker/Endpoints/<endpoint name>`.
 
-#### When you create
+#### When you create, update or configure
 
 | What you see | Why | What to do |
 | --- | --- | --- |
 | `create` stops at once with `ResourceLimitExceeded` | No endpoint quota, or not enough, for the instance type in that region | Ask for it: step 2 |
 | `create` stops after about 30 minutes with `did not start: ... InsufficientInstanceCapacity ...` | AWS had no free machine of that type | Delete the endpoint and wait until it is gone (step 9). Then try again later, another instance type, or another region with its own model package ARN |
+| `create`, `update` or `configure` stops with `... The provided capacity reservation is in invalid status or has insufficient capacity` | The training plan is not active, or has too few instances free: an endpoint you delete holds its instances for about 10 more minutes | A failed `create` leaves its endpoint: delete it (step 9). `update` and `configure` need twice the instances you run (step 10): without them, `delete` and `create` again. Before `create`, check the plan as step 10 shows |
 | `create` stops with `did not start` and another reason | The container did not start | Read its log. An endpoint made without `deploy.py` needs the GPU driver and the two timeouts of step 5 |
 
 #### When a stream opens
@@ -475,9 +485,3 @@ Start with the instance's log in CloudWatch, in the log group
 | A stream closes after 30 seconds | No message for 30 seconds | Send `keepalive` while no audio is sent |
 | A stream closes during a call with no message | The credentials that signed it expired | Move to a new stream before they expire, as the client does, or open streams with credentials that last longer than your calls |
 | At 29 minutes, an `error` with `error_type` `max_duration_exceeded`, then the stream ends with `ModelStreamError` | The model's limit for a session (`max_session_ms` in `session_started`; SageMaker ends a stream at 30): the turn being spoken is committed as it is, and audio sent after is not read | Continue on a new stream before then, at a pause, as the client does |
-
-#### When you update
-
-| What you see | Why | What to do |
-| --- | --- | --- |
-| `update` or `configure` prints `did not start, still on ...: The provided capacity reservation is in invalid status or has insufficient capacity` | The training plan has no instance free for the new version's | Reserve twice the instances you run (step 10), or `delete` and `create` again |
