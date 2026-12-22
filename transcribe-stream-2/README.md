@@ -19,10 +19,10 @@ An AI coding assistant can start from [`AGENTS.md`](../AGENTS.md).
    version and AWS Region you want. If the product page does not open for your AWS account, send the
    account's 12-digit ID to support@fish.audio.
 2. Ask for an endpoint quota of the instance type you run, `<instance type> for endpoint usage` in
-   Service Quotas: `ml.p5en.48xlarge` for eight H200 (the default), `ml.p5e.48xlarge` for eight H200,
-   `ml.p5.48xlarge` for eight H100, `ml.p5.4xlarge` for one H100, or `ml.p6-b300.48xlarge` for eight
-   B300. Updating an endpoint starts a second set of instances first, so ask for twice the most
-   instances you will run (your `scale --max`).
+   Service Quotas: `ml.p5en.48xlarge` for eight H200 (the default), `ml.p5e.48xlarge` for eight H200
+   (version `transcribe-stream-2-20261222b` or later), `ml.p5.48xlarge` for eight H100,
+   `ml.p5.4xlarge` for one H100, or `ml.p6-b300.48xlarge` for eight B300. Updating an endpoint starts a
+   second set of instances first, so ask for twice the most instances you will run (your `scale --max`).
 3. A role SageMaker can assume, with the `AmazonSageMakerFullAccess` policy.
 
 ```bash
