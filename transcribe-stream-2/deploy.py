@@ -64,6 +64,7 @@ MACHINE_IMAGE = "al2023-ami-sagemaker-inference-gpu-4-1"
 # an instance's streams share its CPU); TURN_DETECTOR_STREAMS is what that GPU's memory holds.
 GPUS = {
     "ml.p5en.48xlarge": ("H200", 8),
+    "ml.p5e.48xlarge": ("H200", 8),
     "ml.p5.48xlarge": ("H100", 8),
     "ml.p5.4xlarge": ("H100", 1),
     "ml.p6-b300.48xlarge": ("B300", 8),

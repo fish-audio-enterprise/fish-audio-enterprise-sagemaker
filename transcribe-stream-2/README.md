@@ -19,9 +19,10 @@ An AI coding assistant can start from [`AGENTS.md`](../AGENTS.md).
    version and AWS Region you want. If the product page does not open for your AWS account, send the
    account's 12-digit ID to support@fish.audio.
 2. Ask for an endpoint quota of the instance type you run, `<instance type> for endpoint usage` in
-   Service Quotas: `ml.p5en.48xlarge` for eight H200 (the default), `ml.p5.48xlarge` for eight H100,
-   `ml.p5.4xlarge` for one H100, or `ml.p6-b300.48xlarge` for eight B300. Updating an endpoint starts a
-   second set of instances first, so ask for twice the most instances you will run (your `scale --max`).
+   Service Quotas: `ml.p5en.48xlarge` for eight H200 (the default), `ml.p5e.48xlarge` for eight H200,
+   `ml.p5.48xlarge` for eight H100, `ml.p5.4xlarge` for one H100, or `ml.p6-b300.48xlarge` for eight
+   B300. Updating an endpoint starts a second set of instances first, so ask for twice the most
+   instances you will run (your `scale --max`).
 3. A role SageMaker can assume, with the `AmazonSageMakerFullAccess` policy.
 
 ```bash
@@ -32,7 +33,7 @@ python deploy.py scale --min 1 --max 4
 
 boto3 needs its `crt` extra to use credentials from `aws login`. `create` runs the endpoint
 `transcribe-stream-2` on `ml.p5en.48xlarge`, in the region your AWS
-configuration names; `--instance-type` picks another of the four, and `--name` and `--region`, before
+configuration names; `--instance-type` picks another of the five, and `--name` and `--region`, before
 the command, another name and region (`python deploy.py --region us-west-2 create ...`); give them to
 every later command too. Put the
 [settings](#settings) you want on its line too: changing them later starts new instances.
@@ -42,7 +43,7 @@ start (`ModelDataDownloadTimeoutInSeconds` 1800, `ContainerStartupHealthCheckTim
 1200), the routing, and with `scale` the automatic scaling. For calls that must not be cut, add
 `--never-scale-in` each time you run `scale`: removing an instance ends the calls on it.
 
-To run on instances you reserved with a SageMaker training plan for endpoints, for one of the four
+To run on instances you reserved with a SageMaker training plan for endpoints, for one of the five
 instance types, add `--reservation <plan ARN>` and `--instance-type <the plan's instance type>` to
 `create`, once the plan is active: the endpoint then runs on the plan's instances and no others, and
 `update` and `configure` keep the plan. Keep `scale --max` within the instances the plan holds, and
@@ -88,6 +89,7 @@ three quarters of it. At the defaults, an instance takes:
 | Instance type | Default | `--word-timestamps` | `--no-turn-detector` |
 | --- | --- | --- | --- |
 | `ml.p5en.48xlarge`, 8 H200 (the default) | 540, the turn detector on 4 GPUs | 540, the turn detector on 3 | 1080 |
+| `ml.p5e.48xlarge`, 8 H200 | 540, on 4 | 540, on 3 | 1080 |
 | `ml.p5.48xlarge`, 8 H100 | 300, on 4 | 300, on 3: 270 with the turn detector | 600 |
 | `ml.p6-b300.48xlarge`, 8 B300 | 1200, on 4 | 1200, on 3 | 2400 |
 | `ml.p5.4xlarge`, 1 H100 | 75, no turn detector | needs 8 GPUs | 75 |
