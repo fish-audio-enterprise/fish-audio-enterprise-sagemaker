@@ -9,27 +9,30 @@ read this, then the model's README.
 The guide is [`transcribe-stream-2/README.md`](transcribe-stream-2/README.md); run the commands in
 `transcribe-stream-2/`. The order:
 
-1. The person subscribes on AWS Marketplace and copies the model package ARN of the version, in their
+1. Check the endpoint quota first (`<instance type> for endpoint usage` in Service Quotas, in the
+   person's region; it starts at 0): ask for 2 for a trial, or twice the most instances they will run
+   (their `scale --max`). A request can take a while.
+2. A role SageMaker can assume, with `AmazonSageMakerFullAccess`. The credentials that run
+   `deploy.py` need that policy too.
+3. The person subscribes on AWS Marketplace and copies the model package ARN of the version, in their
    region: each region has its own. Leave the subscription to them.
-2. Check the endpoint quota before deploying (`<instance type> for endpoint usage` in Service Quotas,
-   in that region) and ask for twice the most instances they will run (their `scale --max`). A
-   request can take a while.
-3. A role SageMaker can assume, with `AmazonSageMakerFullAccess`.
 4. Check the settings the person wants (the README's Settings) with `python deploy.py plan
    [settings]`. A model package from an AWS Marketplace subscription takes no settings for now: for
    one, plan and create with the instance type alone (version `transcribe-stream-2-20261222c` or
    later), tell the person it runs the defaults, and where the README would change a setting, plan
-   on the defaults: more instances with `scale --min`, or fewer streams at once. `plan` prints what an
-   instance takes and deploys nothing, while `create` deploys right after it prints. Then deploy with
+   on the defaults: a lower `scale --add-at`, more instances with `scale --min`, or fewer streams at
+   once. `plan` prints what an instance takes and deploys nothing, while `create` deploys right after
+   it prints. Then deploy with
    `python deploy.py create --model-package <arn> --role <arn> [settings]` (changing settings later
    starts new instances), not with SageMaker calls of your own:
    `deploy.py` sets the GPU driver (`InferenceAmiVersion`), the start-up timeouts and the routing the
    container needs. It returns when the endpoint is in service, about 15 minutes later; `update`,
    `configure` and `back` wait as long and then point the scaling at the new version. If your shell
-   has a time limit, run these four in the background; if `update`, `configure` or `back` is cut off,
-   run `scale` again once the endpoint is in service.
+   has a time limit, run these four in the background; if `update`, `configure` or `back` is cut off
+   on an endpoint with scaling on, run `scale` again once the endpoint is in service.
 5. Check it, with Node.js 20 or later: `npm install`, then `node realtime.mjs <endpoint name> sample.wav`.
-6. Scale it: `python deploy.py scale --min <n> --max <n>`.
+6. Before production, scale it: `python deploy.py scale --min <n> --max <n> [--add-at <n>]`. The
+   README's Capacity and scaling says how to pick the three from the person's load test.
 
 To call the endpoint from an application, start from `realtime.mjs` (Node.js) or the notebook
 (Python). Easy to get wrong:
@@ -57,6 +60,13 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
   `--word-timestamps`. Both need an 8-GPU instance type: `ml.p5.4xlarge` has neither. Without word timestamps, a `config` with
   `results.primary_speaker`, of any value, is refused; a `config` with `results.diarization_mode` is
   refused on every endpoint.
+- Capacity, for a subscription too: the person load-tests traffic like their clients' (README,
+  Capacity) to find what an instance serves well for their use, and sets `scale --add-at` below it,
+  as the README's 7.2 works out. When their streams can rise by a whole instance's within 10
+  minutes, 7.2 keeps the peak's instances running instead, with no `--add-at`.
+  `engine_error` followed by a `committed` with `degraded: true` is a turn whose final pass failed:
+  read the instance's log in CloudWatch first, and when the failures come with the busiest hours,
+  lower `scale --add-at` or raise `scale --min`.
 - The next three items change settings: none of them applies to an AWS Marketplace subscription for
   now (step 4).
 - By default, or with `--turn-detector` without a number, the turn detector gets as many GPUs as serve every stream, but
@@ -70,18 +80,17 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
   with their other settings).
 - The default streams per GPU are one figure for every use, under the lowest case measured: a GPU
   carries more or fewer with the turn detector, drafts and how much of the time speakers talk (fewer
-  when they talk more). The person load-tests traffic like their clients' (README, Capacity) to find
-  the limit for their use, and sets `--sessions-per-gpu` from it. Leave `--turn-detector-sessions`
-  at its default, what the turn detector's memory holds: a higher number serves no more, and `plan`
-  then counts streams it does not serve. `engine_error` followed by a `committed` with `degraded:
-  true` is a turn whose final pass failed: read the instance's log in CloudWatch first, and lower
-  `--sessions-per-gpu` only when the failures come with the busiest hours.
+  when they talk more). `--sessions-per-gpu` is the load test's total divided by the GPUs that ran
+  the model in it (`plan` prints how many), rounded down; lower it when degraded turns come with the
+  busiest hours. Leave `--turn-detector-sessions` at its default, what the turn detector's memory
+  holds: a higher number serves no more, and `plan` then counts streams it does not serve.
 - `update` keeps the turn detector's GPUs. With the turn detector on, run `plan` with the person's
   settings and `--instance-type` afterwards: if the split it shows differs from what `update`
-  printed, ask the person, and `configure` with those settings moves to it (raise `scale --min`
-  first if it takes fewer streams an instance). A number of GPUs the person chose is theirs to keep.
-- `configure` replaces the whole set of settings, and `scale` its `--never-scale-in`: repeat every
-  one to keep.
+  printed, ask the person, and `configure` with those settings moves to it (if it takes fewer
+  streams an instance, first do what the README's step 9 says). A number of GPUs the person chose is
+  theirs to keep.
+- `configure` replaces the whole set of settings, and `scale` its `--add-at` and `--never-scale-in`:
+  repeat every one to keep.
 - A SageMaker training plan the person bought, of an instance type `deploy.py` takes, goes on the
   endpoint only at `create`: `--reservation <plan ARN> --instance-type <the plan's>`, once the plan
   is active. `update` and `configure` keep it, and start the new version's instances before the old
@@ -92,4 +101,4 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
   WebSocket connection`) reached an instance at its limit of streams, or one that is stopping: try again, and if it goes on, raise `--max` with
   `deploy.py scale`, and the quota with it.
 
-When something fails, the README's Troubleshooting table says what to do.
+When something fails, the README's Troubleshooting says what to do.
