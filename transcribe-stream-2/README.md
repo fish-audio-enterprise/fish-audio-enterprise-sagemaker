@@ -132,7 +132,7 @@ You can add to the `create` line:
 
 | Add | Default | For |
 | --- | --- | --- |
-| `--name <name>` or `--region <region>`, before `create` | `transcribe-stream-2`, your AWS configuration's region | Another name or region. Give it, before the command, to every later `deploy.py` command; `realtime.mjs` takes the name as its first argument |
+| `--name <name>` or `--region <region>`, before `create` | `transcribe-stream-2`, the region of `AWS_REGION` or of your AWS configuration | Another name or region. Give it, before the command, to every later `deploy.py` command; `realtime.mjs` takes the name as its first argument |
 | `--reservation <plan ARN>` | | Reserved instances: [step 10](#10-reserved-instances-optional--terminal) |
 
 <details>
