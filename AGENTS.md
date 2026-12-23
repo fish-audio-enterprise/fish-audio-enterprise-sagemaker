@@ -42,6 +42,11 @@ To call the endpoint from an application, start from `realtime.mjs` (Node.js) or
   on port 8443. The
   [WebSocket reference](https://docs.fish.audio/api-reference/endpoint/websocket/asr-realtime) has
   every message and option; here there is no API key and no model header.
+- SageMaker refuses some streams with `ThrottlingException` when many open at once: try them again a
+  second or two later, as `realtime.mjs` does. Create a VPC interface endpoint in every Availability
+  Zone the servers run in: in our tests, the default hostname resolved to the endpoint in the
+  server's own zone, and each zone took about 125 streams at once, so spread the streams over zones
+  (README, step 8).
 - In Python, open the stream with `aws-sdk-sagemaker-runtime-http2` (Python 3.12 or later), as the
   notebook does, and add the new streams and reconnects of `realtime.mjs`: the notebook has neither.
 - Send `keepalive` while no audio is sent: a stream that carries no message for 30 seconds is closed.

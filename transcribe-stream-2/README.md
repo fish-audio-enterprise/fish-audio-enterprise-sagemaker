@@ -263,6 +263,7 @@ every message and option. On this endpoint:
 | | |
 | --- | --- |
 | Connection | `InvokeEndpointWithBidirectionalStream` to `runtime.sagemaker.<region>.amazonaws.com` on port 8443, not 443: let it through your firewalls and proxies. Open the streams from your backend, in the endpoint's region: from another continent the network adds hundreds of milliseconds. Your end users never call the endpoint |
+| Private network | From a VPC without internet access, call through an interface VPC endpoint for `com.amazonaws.<region>.sagemaker.runtime`, with private DNS on and port 8443 open to your servers in its security group. Create it in every Availability Zone your servers run in. In our tests, the default hostname resolved to the endpoint in the server's own zone, and each zone took about 125 streams at once, even with two endpoints in it: spread the streams over zones, with servers in each zone or by opening them to the endpoint's zonal DNS names in turn |
 | Access | IAM: `sagemaker:InvokeEndpoint` on the endpoint's ARN. No API key, no model header |
 | Audio | 16-bit PCM in one channel, at 8000 to 48000 Hz (the reference lists the rates). Decode phone audio in μ-law or A-law to 16-bit PCM, and send it at 8000 Hz |
 | Messages | MessagePack-encoded: a `config`, then `audio` once the session has started, then `audio_done` |
@@ -283,8 +284,9 @@ Python, add it yourself.
 - does the same before the credentials it signed the stream with expire, at the first pause once
   they have less than 4 minutes left or at 1 minute: temporary credentials (a role, SSO,
   `aws login`) last from 15 minutes to a few hours;
-- connects again when an instance stops or is at its limit of streams, or a stream is lost, and then
-  sends the audio since the last committed turn again, its last 90 seconds at most;
+- connects again when SageMaker refuses a stream, an instance stops or is at its limit of streams, or
+  a stream is lost, and then sends the audio since the last committed turn again, its last 90
+  seconds at most;
 - stops when the endpoint refuses its `config` (an `error` with `code` 400): another stream would be
   refused too.
 
@@ -475,6 +477,8 @@ Start with the instance's log in CloudWatch, in the log group
 | What you see | Why | What to do |
 | --- | --- | --- |
 | Opening a stream fails before any message arrives, with `ModelError` 424 `Failed to establish WebSocket connection` | The instance it reached is at its limit of streams, or stopping | Try again, as the client does; if it goes on, raise `--max` (step 7.3), and the quota with it |
+| Opening a stream fails before any message arrives, with `ThrottlingException` | SageMaker refuses some streams when many open at once. Through a VPC endpoint, in our tests, it refused every new one while about 125 were open in the zone the server reached | Try again a second or two later, as the client does. If it goes on through a VPC endpoint, spread the streams over its zones (step 8) |
+| Opening a stream fails after about 15 seconds with `HTTP/2 stream is abnormally aborted in mid-communication with result code 2`, and the client gives up after about 2 minutes | Port 8443 is blocked on the way: a firewall, a proxy, or the security group of a VPC endpoint. We also saw it when many streams were retried at once through a VPC endpoint | Let 8443 through to `runtime.sagemaker.<region>.amazonaws.com` (step 6). If it is open, open fewer streams at once |
 | An `error` with `error_type` `invalid_config` says `results.primary_speaker is not supported by this model` | Word timestamps are off: a `config` with `results.primary_speaker`, of any value, is refused | Leave the field out, or deploy with `--word-timestamps` (step 11), which a subscription does not take for now |
 | An `error` with `error_type` `invalid_config` says `results.diarization_mode is not supported by this model` | This endpoint does not take the field, of any value | Leave it out |
 
